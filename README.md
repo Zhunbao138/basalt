@@ -1,23 +1,34 @@
-# SSD-backed context for Qwen4 on two GPUs
+# Basalt · Qwen4 256K with an SSD-backed KV cache
 
-**Keep all experts in VRAM and use an NVMe SSD for long context.** This experimental Linux fork
-runs Qwen4-35B-A3B-NVFP4 with up to 12 slots of 256K tokens each on two 16 GiB RTX 5070 Ti cards.
-The extra storage helps more conversations fit at once. Each slot still has a 262,144-token limit.
+[中文报告](experiments/tiered_kv/REPORT.zh-CN.md) · [Benchmark report](experiments/tiered_kv/README.md) · [Build](experiments/tiered_kv/README.md#build) · [Try SSD mode](experiments/tiered_kv/README.md#try-the-ssd-profile)
 
-As the model reads a prompt, it computes attention keys and values (the **KV cache**) so it can reuse
-earlier context while generating. The GPUs keep the active pages. When the full cache exceeds the RAM
-budget, the launcher keeps a prefix in pinned RAM and backs the remaining NVFP4 pages with temporary
-SSD files. The engine fetches selected pages as needed. The files disappear when the server closes them.
+**Run long conversations on two 16 GiB GPUs while keeping every MoE expert in VRAM.**
+This experimental Linux fork of Basalt runs Qwen4-35B-A3B-NVFP4 across two RTX 5070 Ti cards.
+Each conversation gets up to 262,144 tokens for its prompt, output and speculative lookahead.
 
-**SN8100 test.** With 12 slots configured and two full-length requests active, the public build decoded
-**337.1 tokens/s combined**. All 512 generated token IDs matched the stock reference.
-The separate **733.4 tokens/s** result used RAM backing with 12 active requests.
-SSD access adds latency, so the launcher prefers RAM whenever it fits.
+The GPU holds the active attention pages. When the full KV cache would exceed the host memory budget,
+Basalt keeps the beginning of each conversation in pinned RAM and stores later KV pages in temporary
+files on an NVMe SSD. Sparse attention brings selected pages back to the GPU as needed.
 
-[How SSD context works](experiments/tiered_kv/README.md#how-ssd-context-works) ·
-[Build and run](experiments/tiered_kv/README.md#build) ·
-[Validation data](experiments/tiered_kv/validation.json) ·
-[中文说明](experiments/tiered_kv/README.md#ssd-上下文缓存)
+## What fits on the SSD?
+
+In the 12-slot example, each slot keeps the first **65,536 tokens** of KV data in RAM and has SSD
+space for the next **196,608**. Across all slots that moves up to **11.25 GiB of packed KV data**
+out of host RAM. The cache lasts for the life of the server.
+
+| Test | Full-length requests active | Combined decode | Output IDs matching stock |
+|---|---:|---:|---:|
+| Public build, SN8100 backing | 2 of 12 | 337.1 tok/s | 512 / 512 |
+| Development build, RAM backing | 8 of 8 | 725.1 tok/s | 2,048 / 2,048 |
+| Development build, RAM backing | 12 of 12 | 733.4 tok/s | 3,072 / 3,072 |
+
+The tests used different concurrency levels. **Full-length 12-way SSD throughput remains unmeasured on this build.**
+For the RAM runs, adding four requests raised aggregate throughput by only 1.1% and reduced average
+per-request speed from 90.6 to 61.1 tok/s. Choose 8 slots for interactive use when RAM permits.
+
+[See the storage calculation and test conditions](experiments/tiered_kv/README.md#how-ssd-context-works)
+or [inspect the public build results](experiments/tiered_kv/validation.json).
+This branch requires the MFlashKV dependency in the [experiment build guide](experiments/tiered_kv/README.md#build).
 
 ---
 
