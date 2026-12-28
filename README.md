@@ -1,6 +1,6 @@
 # Basalt · Qwen4 256K with an SSD-backed KV cache
 
-[中文报告](experiments/tiered_kv/REPORT.zh-CN.md) · [Benchmark report](experiments/tiered_kv/README.md) · [Build](experiments/tiered_kv/README.md#build) · [Try SSD mode](experiments/tiered_kv/README.md#try-the-ssd-profile)
+[Chinese report](experiments/tiered_kv/REPORT.zh-CN.md) · [Benchmark report](experiments/tiered_kv/README.md) · [Build](experiments/tiered_kv/README.md#build) · [Try SSD mode](experiments/tiered_kv/README.md#try-the-ssd-profile)
 
 **Run long conversations on two 16 GiB GPUs while keeping every MoE expert in VRAM.**
 This experimental Linux fork of Basalt runs Qwen4-35B-A3B-NVFP4 across two RTX 5070 Ti cards.
@@ -16,15 +16,18 @@ In the 12-slot example, each slot keeps the first **65,536 tokens** of KV data i
 space for the next **196,608**. Across all slots that moves up to **11.25 GiB of packed KV data**
 out of host RAM. The cache lasts for the life of the server.
 
-| Test | Full-length requests active | Combined decode | Output IDs matching stock |
-|---|---:|---:|---:|
-| Public build, SN8100 backing | 2 of 12 | 337.1 tok/s | 512 / 512 |
-| Development build, RAM backing | 8 of 8 | 725.1 tok/s | 2,048 / 2,048 |
-| Development build, RAM backing | 12 of 12 | 733.4 tok/s | 3,072 / 3,072 |
+| Test | Active / slots | All first tokens (s) | Batch finish (s) | Combined decode (tok/s) | Mean per stream (tok/s) | IDs matching stock |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| GPU only | 1 / 1 | 16.72 | 17.37 | 388.6 | 388.6 | 256 / 256 |
+| SN8100 | 2 / 12 | 34.46 | 36.02 | 337.1 | 168.6 | 512 / 512 |
+| SN8100 | 12 / 12 | 208.30 | 214.72 | 484.1 | 40.3 | 3,072 / 3,072 |
+| RAM | 12 / 12 | 212.95 | 217.26 | 731.8 | 61.0 | 3,072 / 3,072 |
 
-The tests used different concurrency levels. **Full-length 12-way SSD throughput remains unmeasured on this build.**
-For the RAM runs, adding four requests raised aggregate throughput by only 1.1% and reduced average
-per-request speed from 90.6 to 61.1 tok/s. Choose 8 slots for interactive use when RAM permits.
+Each row is one offline run on the same public binary, with 261,880 prompt tokens and 256 output
+tokens per active stream. At **12 full streams**, the SN8100 profile delivered **66.1% of RAM
+decode throughput**. All 12 streams wrote KV to the SSD and 11 read it back. Choose RAM for faster
+generation when it fits. SSD backing leaves more host memory available. The offline RAM comparison
+excluded the unused checkpoint pool from the memory estimate. The server retains its normal thresholds.
 
 [See the storage calculation and test conditions](experiments/tiered_kv/README.md#how-ssd-context-works)
 or [inspect the public build results](experiments/tiered_kv/validation.json).
