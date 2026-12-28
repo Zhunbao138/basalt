@@ -1,6 +1,27 @@
-> **Experimental Linux fork** · [Qwen4 TP2 tiered NVFP4 KV at 256K per slot](experiments/tiered_kv/README.md)
->
-> See the experiment guide for the required MFlashKV dependency, build instructions, benchmarks and limitations. This branch targets two Blackwell GPUs. The upstream README follows.
+# SSD-backed context for Qwen4 on two GPUs
+
+**Keep all experts in VRAM and use an NVMe SSD for long context.** This experimental Linux fork
+runs Qwen4-35B-A3B-NVFP4 with up to 12 slots of 256K tokens each on two 16 GiB RTX 5070 Ti cards.
+The extra storage helps more conversations fit at once. Each slot still has a 262,144-token limit.
+
+As the model reads a prompt, it computes attention keys and values (the **KV cache**) so it can reuse
+earlier context while generating. The GPUs keep the active pages. When the full cache exceeds the RAM
+budget, the launcher keeps a prefix in pinned RAM and backs the remaining NVFP4 pages with temporary
+SSD files. The engine fetches selected pages as needed. The files disappear when the server closes them.
+
+**SN8100 test.** With 12 slots configured and two full-length requests active, the public build decoded
+**337.1 tokens/s combined**. All 512 generated token IDs matched the stock reference.
+The separate **733.4 tokens/s** result used RAM backing with 12 active requests.
+SSD access adds latency, so the launcher prefers RAM whenever it fits.
+
+[How SSD context works](experiments/tiered_kv/README.md#how-ssd-context-works) ·
+[Build and run](experiments/tiered_kv/README.md#build) ·
+[Validation data](experiments/tiered_kv/validation.json) ·
+[中文说明](experiments/tiered_kv/README.md#ssd-上下文缓存)
+
+---
+
+## Upstream Basalt README
 
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
