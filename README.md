@@ -1,3 +1,7 @@
+> **Experimental Linux fork** · [Qwen4 TP2 tiered NVFP4 KV at 256K per slot](experiments/tiered_kv/README.md)
+>
+> See the experiment guide for the required MFlashKV dependency, build instructions, benchmarks and limitations. This branch targets two Blackwell GPUs. The upstream README follows.
+
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B** (opt-in), **Hy4.1-flash**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, **Mistral 5 Nano** and **Muse Glimmer 1.5**. It runs

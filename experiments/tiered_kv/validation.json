@@ -1,0 +1,53 @@
+{
+  "engine_commit": "b62a0be",
+  "binary_sha256": "876030f04245d2e4a23c304b9644adcf1878a98f76b7a00b6fbd3d25273327e9",
+  "kernel_cases": 14,
+  "full_gpu": {
+    "mode": "gpu",
+    "expert_audits": 3,
+    "active": 1,
+    "all_first_s": 16.716101070982404,
+    "duration_s": 17.37234903499484,
+    "prefill_tps": 15678.808343511268,
+    "joint_decode_tps": 388.60223603833725,
+    "output_hashes": [
+      "4459f886e39b042b2211ba8f1bfe4876a2502614a459844ab619ff4674f8279e"
+    ],
+    "exact": [
+      true
+    ]
+  },
+  "ssd_12_slots_budget_mib_26048": {
+    "mode": "ssd",
+    "expert_audits": 6,
+    "active": 2,
+    "all_first_s": 34.458717498986516,
+    "duration_s": 36.02055917598773,
+    "prefill_tps": 15224.297951626173,
+    "joint_decode_tps": 337.13593080064464,
+    "output_hashes": [
+      "4459f886e39b042b2211ba8f1bfe4876a2502614a459844ab619ff4674f8279e",
+      "0949922328f38c3ecce608d68d46b50cb991df6b8e948cd4b3998b0f151b6305"
+    ],
+    "exact": [
+      true,
+      true
+    ]
+  },
+  "http": [
+    {
+      "mode": "ram",
+      "slots": 8,
+      "requests": 8,
+      "expert_audits": 14,
+      "generated": 768
+    },
+    {
+      "mode": "ssd",
+      "slots": 12,
+      "requests": 12,
+      "expert_audits": 17,
+      "generated": 1152
+    }
+  ]
+}
