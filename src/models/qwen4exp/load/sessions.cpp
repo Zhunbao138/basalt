@@ -1,3 +1,4 @@
+#include "../decode/ram_index.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -231,6 +232,10 @@ int sessions(Context& context) {
     // (e.g. a layer split whose K/V format lacks batch kernels, such as streamed FP16 or K8V4).
     if (o.batch != 0) {
         const char* off = cli::batch_slots_off_reason(o.serve, o.batch, split_same, multi_gpu, o.kv, (int) o.kv_resident);
+        if (off != nullptr && !o.kv_disk.empty()) {
+            basalt::log::error("basalt generate", "disk KV cannot enable the requested slots: %s", off);
+            return 1;
+        }
         if (off != nullptr) {
             basalt::log::warn("basalt generate", "%d slots are off: %s", o.batch, off);
             o.batch = 0;
@@ -325,7 +330,7 @@ int sessions(Context& context) {
                 const basalt::kernels::QsaShapes sh = basalt::core::qsa_shapes(g);
                 const basalt::kernels::KvDiskBytes plan = basalt::kernels::kv_disk_bytes(
                     sh, (int) ss.qsa_alloc, ss.kv_disk->max_blocks(), ss.kv_disk->staging_blocks(),
-                    basalt::core::qsa_kv_int8() ? basalt::kernels::kKvInt8 : basalt::kernels::kKvF16);
+                    basalt::kernels::kKvQ4);
                 const basalt::kernels::KvDiskBytes actual = ss.kv_disk->actual_bytes();
                 basalt::log::info("basalt generate", "KV streaming (disk): %lld of %lld cells per QSA layer in VRAM, "
                                   "dir=%s (direct_io=%d, %.1f MiB RAM ring+scales)",
@@ -573,7 +578,8 @@ int sessions(Context& context) {
                     }
                     if (on_card && basalt::core::gpu_mem_info(&fb, &tb) == cudaSuccess) {
                         const uint64_t keep_b = keep_for_slots(b + 1);
-                        const uint64_t allocation = tp_on ? basalt::core::cuda_malloc_bytes(bytes) : bytes;
+                        const uint64_t allocation = tp_on ? basalt::core::cuda_malloc_bytes(bytes) +
+                                g.n_qsa_layers()*basalt::core::qsa_index_prefix(slot_cap[(size_t) b]) : bytes;
                         if (tp_on)
                             basalt::log::info("basalt generate", "tensor slot %d CUDA%d: %llu bytes free, %llu slot, "
                                               "%llu kept after slots", b, dev, (unsigned long long) fb,
@@ -601,7 +607,7 @@ int sessions(Context& context) {
                 SlotSession u(new basalt::core::SessionState(), SlotDelete{true, dev, nullptr});
                 basalt::core::qsa_set_kv_lazy(lazy != nullptr);
                 if ((lazy == nullptr && cudaMalloc(&buf, bytes) != cudaSuccess) ||
-                    basalt::core::slot_state_init(g, slot_cap[(size_t) b], K, buf, *u, stage_ss, lo, hi) == 0) {
+                    basalt::core::slot_state_init(g, slot_cap[(size_t) b], K, buf, *u, stage_ss, lo, hi, b) == 0) {
                     cudaGetLastError();
                     basalt::core::qsa_set_kv_lazy(false);
                     if (lazy == nullptr && buf != nullptr) cudaFree(buf);
@@ -624,6 +630,12 @@ int sessions(Context& context) {
                 } else {
                     u.get_deleter().buf = buf;
                     basalt::core::slot_state_zero(*u, g, nullptr);
+                    if (rank1 && b > 0 && basalt::core::ram_pair_bytes(o.max_context, o.batch, o.prompt_cache, o.prefill_chunk)) {
+                        // Rank 0 was synchronized after its own slot loop.
+                        if (cudaDeviceSynchronize() != cudaSuccess ||
+                            !basalt::core::ram_index_join(*bslot_ss[0][b], *u, dev, b, true, err))
+                            return fatal_start_error(err.empty() ? "failed to prepare idle FP32 index" : err);
+                    }
                 }
                 sessions_on_card.push_back(std::move(u));
                 total += bytes;
@@ -637,6 +649,10 @@ int sessions(Context& context) {
                          (int) sessions_on_card.size(), dev, (double) total / 1073741824.0, (double) fb / 1073741824.0);
         }
         for (auto& v : bslot_ss) if ((int) v.size() > fit) v.resize((size_t) fit);   // the same count on every stage
+        if (fit < o.batch && !o.kv_disk.empty()) {
+            basalt::log::error("basalt generate", "disk KV cannot allocate all %d slots: %s", o.batch, slot_limit.c_str());
+            return 1;
+        }
         if (tp_on && fit < o.batch)
             basalt::log::warn("basalt generate", "tensor: %d of %d planned slots remain after allocation (%s)",
                               fit, o.batch, slot_limit.c_str());

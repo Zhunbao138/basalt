@@ -84,6 +84,7 @@ from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY, engine_ke
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, engine_key as bias_key
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, engine_key as logprobs_key
 from serve.engine import lifeline, suspend
+from serve.engine.anonymous_kv import kv_files
 from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines  # noqa: F401
 from serve.engine.process_run import EngineRun, FATAL_PREFIXES  # noqa: F401
 from serve.engine.flags import flag_int, flag_value
@@ -289,9 +290,10 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
         sink = None if log else ProcessEngine.stderr_sink
         stamped = log and self.log
         try:
-            proc = lifeline.popen([engine_bin, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE if sink or stamped else self.log,
-                                  text=True, encoding="utf-8", errors="replace", bufsize=1, env=env)
+            with kv_files(args, env) as launch:
+                proc = lifeline.popen([engine_bin, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE if sink or stamped else self.log,
+                                      text=True, encoding="utf-8", errors="replace", bufsize=1, **launch)
             with self.slot_cv:
                 self.proc = proc
         except OSError as e:                            # missing or not executable: nothing started, so this is a start error
@@ -337,6 +339,15 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
                         raise ValueError
                 except (IndexError, ValueError, TypeError):
                     return "the engine reported invalid READY or batch slot data"
+                # This local profile must never advertise fewer slots or a
+                # partial expert cache when a busy desktop takes more VRAM.
+                required = os.environ.get("BKV_REQUIRED_SLOTS")
+                if required:
+                    if str(slots or 1) != required or context != 262144:
+                        return f"requested {required} x 262144, granted {slots or 1} x {context}"
+                    if (self.info.get("spill_experts"), self.info.get("spill_total"),
+                            self.info.get("expert_slots")) != (0, 10240, 20480):
+                        return "the 256K TP2 profile requires both halves of every Qwen4 expert in VRAM"
                 self.max_context = context
                 self.can_stop = "stop" in f[2:]
                 self.batch = slots

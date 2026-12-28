@@ -39,7 +39,7 @@ public:
     std::optional<int64_t> fixed_prompt_prefix_cut(int64_t from, int64_t before) const override {
         if (!e_.tp.active || !e_.pf_parts.empty() || e_.o.prompt_cache_every != 0) return std::nullopt;
         return fixed_prefix_cut(from, before, e_.sp.chunk(), e_.tp.sp.chunk(), e_.o.short_read,
-                                prefill_mixed_images());
+                                prefill_mixed_images(), e_.o.slot_local_grid);
     }
     bool shares_prompt_prefixes() const override;
     bool prefill_mixed_images() const override { return !e_.mrope_host.empty(); }
@@ -227,6 +227,9 @@ private:
     /// Every expert of every layer has a slot on the main card, which plans each window's experts on the device: the
     /// batch rounds can draft their slots in one pass.
     bool experts_all_resident() const;
+    bool audit_experts(const char* phase, int width, unsigned mask, int64_t lo, int64_t hi, std::string& err);
+    unsigned audited_mask_ = 0;
+    uint64_t audited_windows_ = 0;
     bool solo_win_ = false;   ///< the last window ran on the verifier's solo path
     float batch_scale_ = 1.0f;   ///< the factor on the slot's draft threshold in its last batch round
     int64_t prior_rounds_ = 0;   ///< adaptive rankings before this slot started decoding

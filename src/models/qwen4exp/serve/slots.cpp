@@ -1,6 +1,8 @@
+#include "../decode/ram_index.hpp"
 // src/models/qwen4exp/serve/slots.cpp - what a slot's session asks of the engine: its state, cells, running state
 // and the facts the shared server reports.
 #include "admission.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -36,6 +38,7 @@ void Engine::make_tp_view(basalt::core::SessionState& v, int b) {
     v = tp.ss;
     v.gdn_state = t.gdn_state;
     v.qsa_states = t.qsa_states;
+    v.kv_disk = t.kv_disk;  // the watermark and staged prefix belong to these layers
     v.ple_hist = t.ple_hist;
     v.ple.hist = t.ple_hist;
     v.ple_prev[0] = t.ple_prev[0];
@@ -70,6 +73,7 @@ void Engine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
     v = stage == 0 ? ss : stages[stage - 1]->ss;
     v.gdn_state = t.gdn_state;
     v.qsa_states = t.qsa_states;
+    v.kv_disk = t.kv_disk;  // the watermark and staged prefix belong to these layers
     if (stage > 0) return;   // the PLE block runs on the stage that holds layer 1
     v.ple_hist = t.ple_hist;
     v.ple.hist = t.ple_hist;
@@ -123,6 +127,11 @@ Result Engine::ensure_slot_backed(int b, int64_t end_pos) {
 Result Engine::privatize_slot(int b, int64_t pos, bool trim_tail) {
     std::string e;
     if (!slot_kv_usable_all(b, e)) return {Status::Error, e};
+    if (tp.active && pos < basalt::core::frozen_cells(o.max_context) && basalt::core::ram_index_shared(tp_slot_state(b))) {
+        if (!cards_idle("branching from shared index", e) ||
+            !basalt::core::ram_index_split(slot_state(b), tp_slot_state(b), tp.dev, b, true, e))
+            return {Status::Error, e};
+    }
     bool needed = false;
     for (size_t k = 0; k <= stages.size(); ++k)
         if (basalt::core::session_kv_needs_privatize(stage_state(k, b), pos)) { needed = true; break; }
@@ -202,6 +211,11 @@ Result Engine::zero_slot(int b, int64_t keep_cells) {
             return {Status::Error, e};
         }
         if (!ver.fold_zero_check(b, e)) return {Status::Error, e};   // check mode: the outgoing state compared before it is erased
+    }
+    if (tp.active && basalt::core::ram_index_shared(tp_slot_state(b))) {
+        if (!cards_idle("unsharing idle TP2 index", e) ||
+            !basalt::core::ram_index_split(slot_state(b), tp_slot_state(b), tp.dev, b, false, e))
+            return {Status::Error, e};
     }
     bool had_shared = false;
     for (size_t k = 0; k <= stages.size(); ++k)
@@ -689,7 +703,56 @@ Result Engine::slot_running_restored(int b, int64_t pos, const uint8_t* head) {
             }
         }
     }
-    if (!cards_idle("running state", e) || !ver.fold_restored(b, e)) return {Status::Error, e};
+    if (!cards_idle("running state", e)) return {Status::Error, e};
+    if (o.kv_disk.empty() && tp.active) {
+        // The FP32 source may be reused after a branch. Invalidate both
+        // the exact short prompt view and the conservative packed bounds.
+        const auto forget = [&](basalt::core::SessionState& s, int dev) {
+            const basalt::core::OnDevice on(dev);
+            bool cleared = false;
+            for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+                const auto& st = s.qsa_states[s.qsa_ord0 + j];
+                if (!st.disk_index || st.kv_mode != 1) continue;
+                if (cudaMemsetAsync(st.map.ctl + 13, 0, 3 * sizeof(int32_t), nullptr) != cudaSuccess) return false;
+                cleared = true;
+            }
+            return !cleared || cudaStreamSynchronize(nullptr) == cudaSuccess;
+        };
+        if (!forget(u, 0) || !forget(tp_slot_state(b), tp.dev))
+            return {Status::Error, "failed to clear RAM index hints at a branch"};
+    }
+    if (!o.kv_disk.empty()) {
+        // On a branch even an unflushed tail could have stale LRU entries.
+        // Retire the whole suffix on both ranks, including a partial page.
+        // prepare_decode_pos first rehydrates its still-valid rows into the
+        // per-slot write ring when an earlier generation already flushed it.
+        const auto rewind = [&](basalt::core::SessionState& t, int dev) {
+            const basalt::core::OnDevice on(dev);
+            if (!t.kv_disk || pos < 0 || pos > t.max_cells || t.kv_disk->has_error()) {
+                e = "disk checkpoint slot unavailable";
+                return false;
+            }
+            bool shortened = false;
+            if (!t.kv_disk->prepare_decode_pos(pos, 4, shortened, e)) return false;
+            for (int64_t j = 0; j < t.qsa_alloc; ++j) {
+                auto& st = t.qsa_states[t.qsa_ord0 + j];
+                if (st.kv_disk != t.kv_disk || st.kv_disk_layer != j ||
+                    !basalt::kernels::kv_disk_rewind(st.map, pos / 4, nullptr, e)) {
+                    if (e.empty()) e = "disk checkpoint belongs to another layer";
+                    return false;
+                }
+            }
+            if (cudaStreamSynchronize(nullptr) != cudaSuccess) {
+                e = "disk checkpoint could not retire the superseded suffix";
+                return false;
+            }
+            return true;
+        };
+        if (!tp.active || !rewind(u, 0) || !rewind(tp_slot_state(b), tp.dev))
+            return {Status::Error, e.empty() ? "disk checkpoints need two ranks" : e};
+        basalt::log::info("basalt serve", "DISK_RESTORE slot=%d position=%lld ranks=2", b, (long long) pos);
+    }
+    if (!ver.fold_restored(b, e)) return {Status::Error, e};
     return {};
 }
 

@@ -301,7 +301,30 @@ __device__ __forceinline__ void mma_bf16(float* c, const uint32_t* a, uint32_t b
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-__global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* __restrict__ pooled, int64_t ps,
+// The append freezes all complete blocks. Convert each new row using the
+// exact cvt.rn used by the unprepared scorer. Never convert the tail dot.
+__global__ void pack_bf16_kernel(const float4* __restrict__ src, uint4* __restrict__ dst,
+                                 uint4* __restrict__ prefix, int end, int kept, int retain, int pitch, int first) {
+    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < end; j += gridDim.x * blockDim.x) {
+        uint4 v;
+        // The on-device head may be strided. Cache only the mapped suffix,
+        // indexed relative to the first host row of this layer.
+        const int rel = j - first;
+        if (rel >= 0 && rel < kept) {
+            v = prefix[rel];
+        } else {
+            constexpr int vectors = IDX_DIM / 8;
+            const int k = (j / vectors) * pitch + (j % vectors) * 2;
+            const float4 a = src[k], b = src[k + 1];
+            v = make_uint4(bf2(a.x, a.y), bf2(a.z, a.w), bf2(b.x, b.y), bf2(b.z, b.w));
+            if (rel >= 0 && rel < retain) prefix[rel] = v;
+        }
+        dst[j] = v;
+    }
+}
+
+template <class Key>
+__global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const Key* __restrict__ pooled, int64_t ps,
                                                                 const float* __restrict__ q_idx,
                                                                 const int32_t* __restrict__ steps, int64_t nq,
                                                                 int64_t max_blocks, int64_t reach,
@@ -337,25 +360,30 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
                 qa[k][half + 2 * col] = bf2(v.x, v.y);
             }
     }
-    // keys converted to BF16 as they are staged (NInfer stages BF16 keys): the next stage's rows load into registers
-    // under this stage's MMAs, then go to the other buffer
+    // One aligned vector per lane per iteration. The shared layout,
+    // MMA instructions, reduction order and range checks stay identical.
     uint16_t* ksm = reinterpret_cast<uint16_t*>(bsm);
-    constexpr int PF = BF_NB * IDX_DIM / 4 / 256;   // float4 a thread a stage
-    float4 pf[PF];
+    constexpr int V = 16 / sizeof(Key);
+    constexpr int PF = BF_NB * IDX_DIM / V / 256;
+    using Vec = std::conditional_t<sizeof(Key) == 2, uint4, float4>;
+    Vec pf[PF];
     auto load = [&](int64_t b0) {
 #pragma unroll
         for (int i = 0; i < PF; ++i) {
-            const int e = i * 256 + t, row = e / (IDX_DIM / 4), c = (e % (IDX_DIM / 4)) * 4;
-            pf[i] = b0 + row < hi ? __ldg(reinterpret_cast<const float4*>(pooled + (b0 + row) * ps + c))
-                                  : make_float4(0.f, 0.f, 0.f, 0.f);
+            const int e = i * 256 + t, row = e / (IDX_DIM / V), c = (e % (IDX_DIM / V)) * V;
+            pf[i] = b0 + row < hi ? __ldg(reinterpret_cast<const Vec*>(pooled + (b0 + row) * ps + c)) : Vec{};
         }
     };
     auto store = [&](int buf) {
         uint16_t* dst = ksm + buf * BF_NB * BF_KS;
 #pragma unroll
         for (int i = 0; i < PF; ++i) {
-            const int e = i * 256 + t, row = e / (IDX_DIM / 4), c = (e % (IDX_DIM / 4)) * 4;
-            *reinterpret_cast<uint2*>(dst + row * BF_KS + c) = make_uint2(bf2(pf[i].x, pf[i].y), bf2(pf[i].z, pf[i].w));
+            const int e = i * 256 + t, row = e / (IDX_DIM / V), c = (e % (IDX_DIM / V)) * V;
+            if constexpr (sizeof(Key) == 2) {
+                *reinterpret_cast<uint4*>(dst + row * BF_KS + c) = pf[i];
+            } else {
+                *reinterpret_cast<uint2*>(dst + row * BF_KS + c) = make_uint2(bf2(pf[i].x, pf[i].y), bf2(pf[i].z, pf[i].w));
+            }
         }
     };
     load(first);

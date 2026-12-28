@@ -1,5 +1,11 @@
+#include "ram_index.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/platform/memory.hpp"
+#include "basalt/models/qwen4exp/kernels/index_filter.hpp"
 // src/models/qwen4exp/decode/layer.cpp - the QSA layer's state: KV layout and pools, prompt layout, cell copy, attention pools.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/vmm.hpp"
+#include <cstdlib>
 #include "layer_internal.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
@@ -44,6 +50,10 @@
 #include <tuple>
 #include <vector>
 #include "basalt/log.hpp"
+namespace basalt::kernels {
+void mf_init_map(const KvStreamMap&,int,const void*);
+void mf_destroy_map(const KvStreamMap&);
+}
 namespace basalt::core {
 namespace { bool g_kv_int8 = false, g_kv_q4 = false, g_kv_fp4 = false, g_kv_hybrid = false, g_kv_k8v5 = false; }
 void qsa_set_kv_int8(bool enabled) { g_kv_int8 = enabled; }
@@ -146,6 +156,245 @@ void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0;
 int64_t qsa_kv_resident() { return g_kv_resident; }
 void qsa_set_kv_disk_dir(const std::string& dir) { g_kv_disk_dir = dir; }
 const std::string& qsa_kv_disk_dir() { return g_kv_disk_dir; }
+// The FP32 index has its own CUDA virtual mapping. It is independent of
+// where the K/V bytes live. Limit the RAM experiment to the fixed, streamed
+// NVFP4 profile used by the two-card 256K runs.
+static bool stream_index_allowed(int64_t cells) {
+    if (!g_kv_fp4 || !g_kv_q4 || g_kv_elastic > 0) return false;
+    if (!g_kv_disk_dir.empty()) return true;
+    return cells == 262144 && g_kv_resident > 0 &&
+           std::max(g_kv_resident, qsa_kv_resident_min()) <= cells - 4;
+}
+uint64_t qsa_index_prefix(int64_t cells) {
+    if (!stream_index_allowed(cells)) return 0;
+    const char* s=std::getenv("BKV_INDEX_MIB");
+    if (!s) return 0;
+    char* end=nullptr;
+    const long mib=std::strtol(s,&end,10);
+    if (*end || mib<2 || mib>cells/8192-2 || (mib&1)) return 0;
+    return uint64_t(mib)<<20;
+}
+
+// A zero prefix can also mean that the whole FP32 index lives in RAM.
+bool qsa_index_tiered(int64_t cells) {
+    const char* full = std::getenv("BKV_INDEX_HOST");
+    return qsa_index_prefix(cells) || (full && !std::strcmp(full, "1") && stream_index_allowed(cells));
+}
+static int hint_bits() {
+    const char* v=std::getenv("BKV_BITS");
+    if (v && !std::strcmp(v,"7")) return 7;
+    if (v && !std::strcmp(v,"6")) return 6;
+    return v && !std::strcmp(v,"12") ? 12 : 8;
+}
+static int64_t hint_rows(int64_t rows, int dim, int64_t cells) {
+    const char* mode=std::getenv("BKV_FILTER");
+    const auto bytes=qsa_index_prefix(cells);
+    return mode && *mode=='1' && dim==128 && qsa_index_tiered(cells) ? std::max<int64_t>(0,rows-2-int64_t(bytes/512)) : 0;
+}
+struct DiskIndex {
+    basalt::kernels::IndexHint hint{};
+    uint8_t* addr=nullptr;
+    unsigned long long h_gpu=0,h_host=0,h_tail=0;
+    uint64_t boundary=0;
+    bool borrowed=false;
+    uint64_t prefix=0,total=0;
+    uint8_t* kv_host = nullptr;
+    uint64_t kv_mapped = 0;
+    bool open(uint64_t head,uint64_t size) {
+        const uint64_t page=vmm::granularity(), host_page=vmm::host_granularity();
+        if (!page || !host_page || head>=size || head%page || head%host_page) return false;
+        prefix=head;
+        const uint64_t grain=std::max(page,host_page);
+        total=((size+grain-1)/grain)*grain;
+        addr=vmm::reserve(total,grain);
+        if (!addr) return false;
+        if (prefix) h_gpu=vmm::map(addr,prefix);
+        if (prefix && !h_gpu) return false;
+        // Separate independently mutable pages from the region which can
+        // be deduplicated. The backing of the two spare rows is private.
+        const int64_t cells = int64_t(size / 512 - 2) * 4;
+        const auto limit = frozen_end(cells);
+        const bool eligible = (cells == 262144 || cells == 524288 || cells == 1048576) &&
+            size == uint64_t(cells / 4 + 2) * 512 && prefix < limit && !(limit % grain);
+        boundary = eligible ? limit : total;
+        h_host = vmm::map_host(addr + prefix, boundary - prefix);
+        if (!h_host) return false;
+        if (boundary < total) h_tail = vmm::map_host(addr + boundary, total - boundary);
+        return boundary == total || h_tail;
+    }
+    ~DiskIndex() {
+        if (kv_host) vmm::free_host(kv_host, kv_mapped);
+        if (!addr) return;
+        if (h_tail) vmm::unmap(addr + boundary, total - boundary, h_tail);
+        if (borrowed) vmm::unmap_only(addr + prefix, boundary - prefix);
+        if (h_host) vmm::unmap(addr + prefix, boundary - prefix, h_host);
+        if (h_gpu) vmm::unmap(addr,prefix,h_gpu);
+        vmm::release_range(addr,total);
+    }
+};
+uint64_t ram_pair_bytes(int64_t cells, int slots, int64_t prompt_cache, int64_t chunk) {
+    const char* group = std::getenv("BKV_GROUP");
+    const auto prefix = qsa_index_prefix(cells);
+    const bool supported = g_kv_disk_dir.empty() ? cells == 262144 : (cells == 524288 || cells == 1048576);
+    if (!supported || !qsa_index_tiered(cells) || prompt_cache || slots < 2 || chunk != 2048 ||
+        !group || std::strcmp(group, "1") || prefix >= frozen_end(cells)) return 0;
+    return frozen_end(cells) - prefix;
+}
+
+bool ram_index_shared(const SessionState& s) {
+    if (!s.qsa_states) return false;
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        const auto* p = s.qsa_states[s.qsa_ord0 + j].disk_index;
+        if (p && p->borrowed) return true;
+    }
+    return false;
+}
+
+// Both cards are idle. Confirm the exact bytes before mapping either rank
+// read-only. The device pointer captured by the graphs never changes. No
+// K/V pools, scales, unfinished blocks or inter-request data are shared.
+bool ram_index_join(SessionState& a, SessionState& b, int peer, int slot, bool idle, std::string& err) {
+    if ((a.max_cells != 262144 && a.max_cells != 524288 && a.max_cells != 1048576) ||
+        b.max_cells != a.max_cells || bool(a.kv_disk) != bool(b.kv_disk) ||
+        !a.qsa_states || !b.qsa_states || a.qsa_alloc != 10 || a.qsa_alloc != b.qsa_alloc ||
+        peer <= 0 || a.qsa_ord0 || b.qsa_ord0) {
+        err = "invalid TP2 RAM index pair";
+        return false;
+    }
+    uint64_t bytes = 0;
+    for (int j = 0; j < 10; ++j) {
+        auto& l = a.qsa_states[j];
+        auto& r = b.qsa_states[j];
+        auto* x = l.disk_index;
+        auto* y = r.disk_index;
+        if (!x || !y || x->boundary != frozen_end(a.max_cells) || y->boundary != x->boundary ||
+            x->prefix != y->prefix || x->prefix >= x->boundary ||
+            !x->h_host || y->borrowed || !y->h_host || l.idx_pooled_stride != 128 || r.idx_pooled_stride != 128) {
+            err = "incompatible TP2 RAM index mapping";
+            return false;
+        }
+        const uint64_t span = x->boundary - x->prefix;
+        if (std::memcmp(x->addr + x->prefix, y->addr + y->prefix, span)) {
+            // Unmatched prompt data stays private. A difference in the
+            // initial zeroes would invalidate the admission budget.
+            if (idle) {
+                err = "TP2 idle index is not identical";
+                return false;
+            }
+            basalt::log::info("basalt", "RAM_INDEX_PRIVATE slot=%d first_difference=%d", slot, j);
+            return true;
+        }
+        bytes += span;
+    }
+    // Fail closed on a mapping error. A failed substitution still has the
+    // original handle until the alias has been installed successfully.
+    for (int j = 0; j < 10; ++j) {
+        auto& x = *a.qsa_states[j].disk_index;
+        auto& y = *b.qsa_states[j].disk_index;
+        const uint64_t span = x.boundary - x.prefix;
+        {
+            const OnDevice on(0);
+            if (!on.ok()) { err = "cannot select GPU for TP2 index mapping"; return false; }
+            if (!vmm::set_access(x.addr + x.prefix, span, true)) {
+                err = "cannot protect the owner of the TP2 index";
+                return false;
+            }
+        }
+        const OnDevice on(peer);
+        if (!on.ok()) { err = "cannot select GPU for TP2 index mapping"; return false; }
+        auto* dest = y.addr + y.prefix;
+        if (!vmm::unmap_only(dest, span)) {
+            err = "cannot detach the duplicate TP2 index";
+            return false;
+        }
+        if (!vmm::map_handle(dest, span, x.h_host, true)) {
+            if (!vmm::map_handle(dest, span, y.h_host)) {
+                vmm::release(y.h_host);
+                y.h_host = 0;
+            }
+            err = "cannot attach the read-only TP2 index";
+            return false;
+        }
+        const auto previous = y.h_host;
+        y.h_host = 0;
+        y.borrowed = true;
+        if (!vmm::release(previous)) {
+            err = "cannot release the duplicate TP2 index";
+            return false;
+        }
+    }
+    basalt::log::info("basalt", "RAM_INDEX_JOIN slot=%d idle=%d layers=10 bytes=%llu readonly=1",
+                      slot, int(idle), (unsigned long long)bytes);
+    return true;
+}
+
+// Rebind the second GPU before writing a new sequence. A branch can keep
+// existing rows, while a new prompt immediately zeroes both private copies.
+bool ram_index_split(SessionState& a, SessionState& b, int peer, int slot, bool retain, std::string& err) {
+    if (!ram_index_shared(b)) return true;
+    if (!a.qsa_states || a.qsa_alloc != 10 || b.qsa_alloc != 10 || a.qsa_ord0 || b.qsa_ord0) {
+        err = "invalid shared index at reuse";
+        return false;
+    }
+    uint64_t bytes = 0;
+    for (int j = 0; j < 10; ++j) {
+        const auto* y = b.qsa_states[j].disk_index;
+        if (y && y->borrowed) bytes += y->boundary - y->prefix;
+    }
+    auto available = basalt::platform::available_memory();
+    if (a.max_cells == 1048576 && a.kv_disk && b.kv_disk && available &&
+        available < bytes + (5376ull << 20)) {
+        // A burst of short or different prompts needs private indices.
+        // Reclaim the rotating copies before the next allocation.
+        for (int step=0; step<2; ++step) {
+            for (int rank : {0,peer}) {
+                const OnDevice on(rank);
+                if (!on.ok()) {err="cannot select device for prompt release";return false;}
+                if (!(rank ? b : a).kv_disk->trim_prompt(err)) return false;
+            }
+            available = basalt::platform::available_memory();
+            if (available>=bytes+(4352ull<<20)) break;
+        }
+    }
+    if (!available || available < bytes + (3500ull << 20)) {
+        err = "insufficient free RAM to privatize the TP2 index";
+        return false;
+    }
+    for (int j = 0; j < 10; ++j) {
+        auto* yp = b.qsa_states[j].disk_index;
+        if (!yp || !yp->borrowed) continue;
+        auto& x = *a.qsa_states[j].disk_index;
+        auto& y = *yp;
+        const auto span = y.boundary - y.prefix;
+        auto* dest = y.addr + y.prefix;
+        {
+            const OnDevice on(peer);
+            if (!on.ok()) { err = "cannot select GPU for TP2 index mapping"; return false; }
+            if (!vmm::unmap_only(dest, span)) {
+                err = "cannot detach the read-only index";
+                return false;
+            }
+            y.borrowed = false;
+            y.h_host = vmm::map_host(dest, span);
+            if (!y.h_host) {
+                y.borrowed = vmm::map_handle(dest, span, x.h_host, true);
+                err = "cannot restore a private index";
+                return false;
+            }
+            if (retain) std::memcpy(dest, x.addr + x.prefix, span);
+        }
+        const OnDevice on(0);
+        if (!on.ok()) { err = "cannot select GPU for TP2 index mapping"; return false; }
+        if (!vmm::set_access(x.addr + x.prefix, span, false)) {
+            err = "cannot restore index owner writes";
+            return false;
+        }
+    }
+    basalt::log::info("basalt", "RAM_INDEX_SPLIT slot=%d retain=%d bytes=%llu",
+                      slot, int(retain), (unsigned long long)bytes);
+    return true;
+}
+
 // main sized the streamed minimum for 8-row windows; the start sets the run's own width with the KV flags.
 void qsa_set_kv_window_rows(int rows) { g_kv_window_rows = rows > 0 ? rows : 8; }
 int qsa_kv_window_rows() { return g_kv_window_rows; }
@@ -195,6 +444,10 @@ uint64_t qsa_kv_floor_bytes(const ModelGeometry& g, int64_t max_cells, int64_t s
     return b;
 }
 
+basalt::kernels::IndexHint index_hint(const DiskIndex* index) {
+    return index ? index->hint : basalt::kernels::IndexHint{};
+}
+
 uint64_t qsa_state_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
@@ -231,9 +484,14 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     if (p.mode == 1) n += basalt::kernels::kv_stream_map_bytes(p.slots) + 6 * 16;   // the residency map
     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
     n += (uint64_t) s.idx_dim * 4;                                             // dead
-    if (!elastic) n += (uint64_t) p.pooled_rows * s.idx_dim * 4;               // pooled
+    const bool tiered = !elastic && p.mode == 1 && !ring_cells && qsa_index_tiered(max_cells);
+    if (tiered) n+=hint_rows(p.pooled_rows,s.idx_dim,max_cells)*(16*hint_bits()+8)+32;
+    if (!elastic && !tiered) n += (uint64_t) p.pooled_rows * s.idx_dim * 4;               // pooled
     n += 16;                                                                   // block_pos
-    if (with_rope && !elastic) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;   // cos + sin tables
+    // The fixed NVFP4 streaming profile uses native_rope.cu, whose rope_table_for()
+    // returns an empty table. Both the prompt and verify kernels compute angles.
+    const bool native_rope = tiered || (p.mode == 1 && ring_cells == 0 && g_kv_fp4 && !g_kv_disk_dir.empty());
+    if (with_rope && !elastic && !native_rope) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;   // cos + sin tables
     n += basalt::kernels::qsa_step_bytes();                                    // counts
     n += (uint64_t) s.n_head * 4;                                              // pos_dev
     return align_up16(n) + 256;
@@ -273,6 +531,32 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.kv_rot = st.kv_q4 || st.kv_k8v5;   // K8V4 rotates only V (below); K8V5 rotates K, V and Q
     st.kv_mode = p.mode;
     st.n_slots = p.slots;
+    // Each slot owns an independent cross-layer pool. Only the first slot owns RoPE.
+    // Only the fixed stream payload is repacked. Elastic indexer/RoPE arenas are independent.
+    const int64_t pool_layers = g.n_qsa_layers();
+    if (kv_disk != nullptr) {
+        if (base == nullptr || !g_kv_group || g_kv_group->layers != pool_layers || pool_layers != 10 ||
+            kv_disk_layer < 0 || kv_disk_layer >= pool_layers || (kv_disk_layer > 0 && !share_rope) ||
+            p.mode != 1 || ring_cells != 0 || g_kv_external || g_kv_lazy || g_kv_window_rows < 1 || g_kv_window_rows > 16 ||
+            !st.kv_fp4 || !st.kv_rot || st.kv_hybrid || s.n_head != 8 || s.n_head_kv != 1 ||
+            s.head_dim != 256 || s.page_size != 4 || (max_cells != 1048576 && max_cells != 524288 && max_cells != 262144) || (p.slots < 5120 || p.slots >= pages || p.slots%1024) ||
+            kv_disk->max_blocks() != pages) {
+            basalt::log::error("basalt", "MFlashKV shared pool requires TP2 8Q/1KV, 10 QSA layers, "
+                               "262144, 524288 or 1048576 context, a multiple of 4096 resident cells and at most 16 verify rows");
+            return 0;
+        }
+        if (kv_disk_layer > 0) {
+            const uint64_t offset = qsa_state_bytes(g, max_cells, share_rope->owns_rope, 0) +
+                                    (uint64_t) (kv_disk_layer - 1) * qsa_state_bytes(g, max_cells, false, 0);
+            if (share_rope->kv_disk != kv_disk || share_rope->kv_disk_layer != 0 ||
+                share_rope->n_slots != p.slots || share_rope->n_pages != pages ||
+                !share_rope->k_q4 || !share_rope->v_q4 ||
+                share_rope->k_q4 + offset != base) {
+                basalt::log::error("basalt", "MFlashKV shared pool requires contiguous session layers");
+                return 0;
+            }
+        }
+    }
     const uint64_t rows = (uint64_t) p.slots * s.n_head_kv * s.page_size;   // VRAM rows: the slots
     const uint64_t q4_row = basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim);
     const uint64_t k80_row = basalt::kernels::kv_k8v5_key_bytes_per_head((int) s.head_dim);
@@ -447,9 +731,31 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         } else if (st.kv_k8v5) {
             st.k_q80 = c.take<uint8_t>(rows * k80_row);
             st.v_q51 = c.take<uint8_t>(rows * q51_row);
-        } else if (st.kv_q4) {
+        } else if (st.kv_q4 && !kv_disk) {
             st.k_q4 = c.take<uint8_t>(rows * q4_row);
             st.v_q4 = c.take<uint8_t>(rows * q4_row);
+        } else if (kv_disk != nullptr) {
+            // Pull P bytes from each of N layers to the front. Metadata j starts at
+            // old_base[j] + (N-j)*P. Its end is the start of metadata j+1, including
+            // the original padding. The final layer and the arena end stay fixed.
+            const uint64_t payload = (uint64_t) p.slots *
+                    basalt::kernels::kv_block_bytes(s, basalt::kernels::kKvQ4);
+            if (kv_disk_layer == 0) {
+                Cursor pool{static_cast<uint8_t*>(base)};
+                const uint64_t pool_rows = rows * pool_layers;
+                st.k_q4 = pool.take<uint8_t>(pool_rows*q4_row);
+                st.v_q4 = pool.take<uint8_t>(pool_rows*q4_row);
+                if (pool.used != payload * pool_layers || align_up16(payload) != payload) {
+                    basalt::log::error("basalt", "MFlashKV shared pool alignment mismatch");
+                    return 0;
+                }
+            } else {
+                st.k_q4 = share_rope->k_q4;
+                st.v_q4 = share_rope->v_q4;
+            }
+            // Keep the per-layer byte count and scratch capacity unchanged.
+            c.p += (pool_layers - 1 - kv_disk_layer) * payload;
+            c.take_bytes(payload);
         } else if (st.kv_int8) {   // st, not the global: the drafter's ring is INT8 under --kv k8v4 too
             st.k_q = c.take<int8_t>(rows * s.head_dim);
             st.v_q = c.take<int8_t>(rows * s.head_dim);
@@ -484,7 +790,31 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
     st.idx_pooled_rows = p.pooled_rows;
     if (!elastic) {
-        st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
+        if (p.mode == 1 && !ring_cells && st.kv_fp4 && qsa_index_tiered(max_cells)) {
+            auto* idx = new DiskIndex();
+            if (!idx->open(qsa_index_prefix(max_cells),uint64_t(p.pooled_rows)*s.idx_dim*sizeof(float))) {
+                delete idx;
+                basalt::log::error("basalt", "cannot back CUDA FP32 index tier");
+                return 0;
+            }
+            st.disk_index=idx;
+            if (auto n=hint_rows(p.pooled_rows,s.idx_dim,max_cells)) {
+                auto& hint=idx->hint;
+                hint.first=int(idx->prefix/512);
+                hint.capacity=hint.first+int(n);
+                hint.bits=hint_bits();
+                hint.words=c.take<unsigned>(uint64_t(n)*4*hint.bits);
+                hint.scale_error=c.take<float>(uint64_t(n)*2);
+                hint.end=st.map.ctl+13;
+            }
+            st.idx_pooled=reinterpret_cast<float*>(idx->addr);
+            if (kv_disk_layer==0)
+                basalt::log::info("basalt", "QSA_INDEX fp32 layers=%d gpu_mib=%d host_mib=%d",
+                                  int(pool_layers),int((idx->prefix*pool_layers)>>20),
+                                  int(((idx->total-idx->prefix)*pool_layers)>>20));
+        } else {
+            st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
+        }
         st.idx_pooled_stride = s.idx_dim;
         st.idx_pooled_arena = nullptr;
     }
@@ -492,12 +822,16 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     if (share_rope != nullptr) {
         st.cos_tab = share_rope->cos_tab;
         st.sin_tab = share_rope->sin_tab;
-    } else if (!elastic) {
+    } else if (!elastic && !st.disk_index && !(kv_disk && st.kv_fp4)) {
         st.cos_tab = c.take<float>((uint64_t) max_cells * (s.n_rot / 2));
         st.sin_tab = c.take<float>((uint64_t) max_cells * (s.n_rot / 2));
     }
     st.step = c.take<int32_t>((uint64_t) basalt::kernels::kStepCount);
     st.pos_dev = c.take<int32_t>((uint64_t) s.n_head);
+    if ((kv_disk || st.disk_index) && c.used > qsa_state_bytes(g, max_cells, share_rope == nullptr, 0)) {
+        basalt::log::error("basalt", "streamed layer metadata exceeds its reserved span");
+        return 0;
+    }
     // the pinned staging the uploads copy FROM - see the note on `host_step` in the header
     if (cudaHostAlloc((void**) &st.host_step, basalt::kernels::qsa_step_bytes(),
                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
@@ -516,7 +850,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                                        : st.kv_q4 ? basalt::kernels::kKvQ4
                                                   : st.kv_int8 ? basalt::kernels::kKvInt8 : basalt::kernels::kKvF16;
         // Disk-backed streaming: INT8 (codes + scales) or FP16 (raw unquantized K/V) blocks in the host ring.
-        const bool disk_mode = (p.mode == 1 && kv_disk != nullptr && !st.kv_q4 && !st.kv_hybrid && !st.kv_k8v5);
+        const bool disk_mode = (p.mode == 1 && kv_disk != nullptr && st.kv_fp4 && !st.kv_hybrid && !st.kv_k8v5);
         const int64_t host_blocks = disk_mode ? kv_disk->ring_blocks() : pages;
         const uint64_t hrows = (uint64_t) host_blocks * s.n_head_kv * s.page_size;
         const uint64_t bytes = disk_mode
@@ -524,8 +858,25 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             : qsa_state_host_bytes(g, max_cells, ring_cells);
         uint8_t* h = nullptr;
         uint8_t* d = nullptr;
-        if (cudaHostAlloc((void**) &h, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-            cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
+        const bool ram_vmm = st.disk_index && !kv_disk && p.mode == 1 && st.kv_fp4 &&
+            max_cells == 262144 && s.n_head_kv == 1 && s.head_dim == 256 && hrows == 262144 &&
+            q4_row == 144 && bytes == 2 * hrows * q4_row + 4 * 256;
+        if (ram_vmm) {
+            // Two 36 MiB arrays are individually aligned, so this fixed
+            // geometry needs no inter-array padding. Host VMM maps the
+            // physical pages to this GPU and to the CPU at the same VA.
+            auto& owner = *st.disk_index;
+            h = d = owner.kv_host = vmm::alloc_host(2 * hrows * q4_row, owner.kv_mapped, false);
+            if (!h || owner.kv_mapped < 2 * hrows * q4_row) {
+                qsa_state_release(st);
+                basalt::log::error("basalt", "cannot allocate the NVFP4 RAM KV mapping");
+                return 0;
+            }
+            if (kv_disk_layer == 0)
+                basalt::log::info("basalt", "RAM_KV_VMM layers=%d bytes=%llu",
+                                  int(pool_layers), (unsigned long long)(owner.kv_mapped * pool_layers));
+        } else if (cudaHostAlloc((void**) &h, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                   cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
             if (h != nullptr) cudaFreeHost(h);
             qsa_state_release(st);
             // the driver may pin only a small amount of host memory in all, which is less than a long context of
@@ -535,27 +886,36 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                                  (double) g_kv_host_bytes / 1073741824.0);
             return 0;
         }
-        st.host_pinned = h;
-        g_kv_host_bytes += bytes;
+        st.host_pinned = ram_vmm ? nullptr : h;
+        g_kv_host_bytes += ram_vmm ? st.disk_index->kv_mapped : bytes;
         Cursor hc{d};
         if (st.kv_k8v5) {
             st.host.k_q80 = hc.take<uint8_t>(hrows * k80_row);
             st.host.v_q51 = hc.take<uint8_t>(hrows * q51_row);
-        } else if (st.kv_q4) {
+        } else if (st.kv_q4 && !disk_mode) {
             st.host.k_q4 = hc.take<uint8_t>(hrows * q4_row);
             st.host.v_q4 = hc.take<uint8_t>(hrows * q4_row);
-        } else if (st.kv_int8) {
-            st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);
-            st.host.v_q = hc.take<int8_t>(hrows * s.head_dim);
-            st.host.k_scale = hc.take<uint16_t>(hrows * (s.head_dim / basalt::kernels::KV_Q8_GROUP));
-            st.host.v_scale = hc.take<uint16_t>(hrows * (s.head_dim / basalt::kernels::KV_Q8_GROUP));
+            if (ram_vmm && hc.used > st.disk_index->kv_mapped) {
+                qsa_state_release(st);
+                return 0;
+            }
+        } else if (st.kv_int8 || disk_mode) {
+            const int stride=disk_mode?s.head_dim/2:s.head_dim;
+            const int groups=disk_mode?s.head_dim/32:s.head_dim/basalt::kernels::KV_Q8_GROUP;
+            st.host.k_q = hc.take<int8_t>(hrows * stride);
+            st.host.v_q = hc.take<int8_t>(hrows * stride);
+            st.host.k_scale = hc.take<uint16_t>(hrows * groups);
+            st.host.v_scale = hc.take<uint16_t>(hrows * groups);
             if (disk_mode) {
                 st.host.ring_blocks = host_blocks;
+                // NVFP4 tail shares the same split representation as the disk staging window.
+                st.host.k_q4=reinterpret_cast<uint8_t*>(st.host.k_q);
+                st.host.v_q4=reinterpret_cast<uint8_t*>(st.host.v_q);
                 Cursor hh{h};
-                int8_t* h_kq = hh.take<int8_t>(hrows * s.head_dim);
-                int8_t* h_vq = hh.take<int8_t>(hrows * s.head_dim);
-                uint16_t* h_ks = hh.take<uint16_t>(hrows * (s.head_dim / basalt::kernels::KV_Q8_GROUP));
-                uint16_t* h_vs = hh.take<uint16_t>(hrows * (s.head_dim / basalt::kernels::KV_Q8_GROUP));
+                int8_t* h_kq = hh.take<int8_t>(hrows * stride);
+                int8_t* h_vq = hh.take<int8_t>(hrows * stride);
+                uint16_t* h_ks = hh.take<uint16_t>(hrows * groups);
+                uint16_t* h_vs = hh.take<uint16_t>(hrows * groups);
                 std::string kerr;
                 if (!kv_disk->register_layer(kv_disk_layer, h_kq, h_vq, h_ks, h_vs, kerr)) {
                     basalt::log::error("basalt", "kv_disk: register_layer(%d): %s", kv_disk_layer, kerr.c_str());
@@ -591,7 +951,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     // agree with the host's libm.  A table shorter than the sequence would have the rotation read past it.
     // The process's rope scaling (none by default) is INSIDE the table - the rotation kernels cannot tell.
     if (share_rope == nullptr) {
-        if (!elastic) {   // an elastic state's arena is filled from the table as it maps
+        if (!elastic && st.cos_tab) {   // an elastic state's arena is filled from the table as it maps
             std::vector<float> hc((size_t) max_cells * (s.n_rot / 2)), hs((size_t) max_cells * (s.n_rot / 2));
             basalt::kernels::build_rope_table((int) s.n_rot, basalt::kernels::rope_scaling(), (int) max_cells,
                                               hc.data(), hs.data());
@@ -599,12 +959,13 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             basalt::core::device_copy(st.sin_tab, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice);
         }
         st.owns_rope = true;
-        if (s.n_rot == 64)   // registers the table in mrope.hpp (native/prompt kernels compute angles on device via rope_table_for)
+        if (s.n_rot == 64 && st.cos_tab)   // registers the table in mrope.hpp (native/prompt kernels compute angles on device via rope_table_for)
             basalt::kernels::rope_table_set(st.cos_tab, st.sin_tab, (int) max_cells, basalt::kernels::rope_scaling());
     }
     // a whole state's page table is the shared IDENTITY (identity_page_table), the simplest legal mapping; a streamed
     // state starts with nothing resident (lazy slots reset in slot_state_remap once backed), a ring at `block % n_slots`.
     if (p.mode == 1) {
+        if (st.kv_disk && st.kv_fp4) basalt::kernels::mf_init_map(st.map, st.kv_disk_layer, kv_disk->dev_for_layer(kv_disk_layer).doorbell);
         if (!g_kv_lazy) basalt::kernels::kv_stream_reset(st.map, nullptr);
     } else if (p.mode == 2) {
         basalt::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
@@ -621,6 +982,9 @@ bool qsa_kv_external() { return g_kv_external; }
 void qsa_set_kv_group(QsaKvGroup* group) { g_kv_group = group; }
 
 void qsa_state_release(QsaState& st) {
+    if (st.kv_disk && st.kv_fp4) basalt::kernels::mf_destroy_map(st.map);
+    delete st.disk_index;
+    st.disk_index=nullptr;
     delete st.kv_arena;
     st.kv_arena = nullptr;
     st.idx_pooled_arena = nullptr;
@@ -643,7 +1007,9 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     const size_t rows = (size_t) pages * s.n_head_kv * s.page_size;
     // an array of `row` bytes a row: contiguous, or a tenant of the session's range (one page's bytes every page_mul pages')
     const auto clear = [&](void* at, size_t row) {
-        if (pages <= 0) return;
+        // Each layer resets its own page table below. Never clear a physical
+        // slot owned by another layer. An invalidated page is refilled in full.
+        if (pages <= 0 || (st.kv_disk != nullptr && st.kv_fp4)) return;
         if (st.page_mul > 1 && st.kv_group != nullptr)
             cudaMemset2DAsync(at, (size_t) st.page_mul * s.n_head_kv * s.page_size * row, 0, (size_t) s.n_head_kv * s.page_size * row,
                               (size_t) pages, cs);
@@ -763,6 +1129,7 @@ void qsa_prompt_state_clear(const QsaState& st, const ModelGeometry& g, void* st
 
 bool qsa_state_copy_cells(QsaState& dst, const QsaState& src, const ModelGeometry& g, int64_t cell0, int64_t cell1,
                           const DeviceCopy& copy, std::string& err, const DeviceCopy2D& copy_2d) {
+    if(src.kv_disk || dst.kv_disk) return false; // disk ring is not a linear host pool
     const QsaShapes s = qsa_shapes(g);
     if (dst.kv_mode == 2 || src.kv_mode == 2 || (dst.kv_mode == 1 && !dst.host.present()) ||
         (src.kv_mode == 1 && !src.host.present()) || dst.kv_int8 != src.kv_int8 || dst.kv_q4 != src.kv_q4 ||

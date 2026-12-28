@@ -1,6 +1,10 @@
 # Qwen4 (Qwen3.8 Flash-Next and Qwen4-35B-A3B) targets. Per-file flags (--use_fast_math) are set in the cmake/ modules by source path.
 
 # The model's CUDA kernels: GDN, gated residual, QSA, heads, router, shared expert, verify, KV.
+set(MFLASHKV_ROOT "" CACHE PATH "Path to MiniMax-AI/MFlashKV checkout with CUDA PureLRU")
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT EXISTS "${MFLASHKV_ROOT}/lru/cuda/lru.cu")
+  message(FATAL_ERROR "Experimental TP2 disk adapter needs Linux and -DMFLASHKV_ROOT=/path/to/MFlashKV")
+endif()
 add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/ngram.cpp
   src/models/qwen4exp/kernels/dec_moe.cu
@@ -36,6 +40,8 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/kv_q8.cu
   src/models/qwen4exp/kernels/kv_k8v5.cu
   src/models/qwen4exp/kernels/kv_stream.cu
+  src/models/qwen4exp/kernels/gpu_ring.cu
+  "${MFLASHKV_ROOT}/lru/cuda/lru.cu"
   src/models/qwen4exp/kernels/kv_disk.cpp
   src/models/qwen4exp/kernels/kv_q4.cu
   src/models/qwen4exp/kernels/fused_gr.cu
@@ -197,3 +203,5 @@ add_library(model_qwen4exp_prefill STATIC src/models/qwen4exp/prefill/gemm.cu sr
   src/models/qwen4exp/prefill/handoff.cpp)
 target_include_directories(model_qwen4exp_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
 target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_engine prefill_mxfp8 cublas_library ${_gpu_runtime_target})
+
+target_include_directories(model_qwen4exp_kernels PRIVATE "${MFLASHKV_ROOT}/include")

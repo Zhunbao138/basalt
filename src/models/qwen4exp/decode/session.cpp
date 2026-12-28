@@ -69,6 +69,29 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     return align_up(n, SESSION_STATE_ALIGN) + 4096;
 }
 
+static bool open_disk(const ModelGeometry& g, SessionState& s, int64_t max_cells, int disk_slot) {
+    if (!qsa_kv_disk_dir().empty() && g.n_qsa_layers() > 0 && qsa_kv_resident() > 0) {
+        const QsaShapes shapes = qsa_shapes(g);
+        const int64_t pages = (max_cells + shapes.page_size - 1) / shapes.page_size;
+        const int64_t slots = (std::max(qsa_kv_resident(), qsa_kv_resident_min()) + shapes.page_size - 1) / shapes.page_size;
+        if (slots < pages) {
+            s.kv_disk = new basalt::kernels::KvDiskBacking();
+            std::string kerr;
+            // staging holds one verify window's misses: the run's window rows x 514 blocks (kv_stream.hpp)
+            if (!s.kv_disk->init(qsa_kv_disk_dir(), (int) s.qsa_alloc, pages, shapes, kerr,
+                                 basalt::kernels::kKvDiskDefaultRingBlocks,
+                                 basalt::kernels::kv_disk_staging_blocks(shapes, qsa_kv_window_rows()),
+                                 qsa_kv_fp4() ? basalt::kernels::kKvQ4 : basalt::kernels::kKvF16, disk_slot)) {
+                basalt::log::error("basalt", "kv_disk: init failed: %s", kerr.c_str());
+                delete s.kv_disk;
+                s.kv_disk = nullptr;
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
                       int64_t layer_lo, int64_t layer_hi) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
@@ -106,28 +129,10 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.qsa_buf_arena = take(qsa_buffers_bytes(g, max_cells));
 
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
-    // Disk-backed KV streaming (when --kv-disk is set and slots < total pages): one shared backing store for all
-    // QSA layers of the single active conversation.  INT8 (codes + scales) or FP16 (unquantized K/V).
-    if (!qsa_kv_disk_dir().empty() && g.n_qsa_layers() > 0 && qsa_kv_resident() > 0) {
-        const QsaShapes shapes = qsa_shapes(g);
-        const int64_t pages = (max_cells + shapes.page_size - 1) / shapes.page_size;
-        const int64_t slots = (std::max(qsa_kv_resident(), qsa_kv_resident_min()) + shapes.page_size - 1) / shapes.page_size;
-        if (slots < pages) {
-            s.kv_disk = new basalt::kernels::KvDiskBacking();
-            std::string kerr;
-            // staging holds one verify window's misses: the run's window rows x 514 blocks (kv_stream.hpp)
-            if (!s.kv_disk->init(qsa_kv_disk_dir(), (int) s.qsa_alloc, pages, shapes, kerr,
-                                 basalt::kernels::kKvDiskDefaultRingBlocks,
-                                 basalt::kernels::kv_disk_staging_blocks(shapes, qsa_kv_window_rows()),
-                                 qsa_kv_int8() ? basalt::kernels::kKvInt8 : basalt::kernels::kKvF16)) {
-                basalt::log::error("basalt", "kv_disk: init failed: %s", kerr.c_str());
-                delete s.kv_disk;
-                s.kv_disk = nullptr;
-                delete[] s.qsa_states;
-                s.qsa_states = nullptr;
-                return 0;
-            }
-        }
+    if (!open_disk(g, s, max_cells, 0)) {
+        delete[] s.qsa_states;
+        s.qsa_states = nullptr;
+        return 0;
     }
     // a layer whose pinned RAM could not be had (KV streaming's host copy) is half-built: going on would have the
     // attention read null host pointers at the first request ("illegal memory access"), so the session fails here
@@ -188,7 +193,7 @@ uint64_t session_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t l
 }
 
 uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                         const SessionState& rope_from, int64_t layer_lo, int64_t layer_hi) {
+                         const SessionState& rope_from, int64_t layer_lo, int64_t layer_hi, int disk_slot) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     uint8_t* p = (uint8_t*) base;
@@ -213,12 +218,18 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
     s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? (uint64_t) s.qsa_alloc * rest : 0);
     s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
+    if (!open_disk(g, s, max_cells, disk_slot)) {
+        delete[] s.qsa_states;
+        s.qsa_states = nullptr;
+        return 0;
+    }
     const QsaState* rope = &rope_from.qsa_states[rope_from.qsa_primary()];
     QsaKvGroup group;   // the layers' pool arrays share one range (elastic states)
     group.layers = s.qsa_alloc;
     qsa_set_kv_group(&group);
     for (int64_t j = 0; j < s.qsa_alloc; ++j)
-        if (qsa_state_init(g, max_cells, qp + (uint64_t) j * rest, s.qsa_states[s.qsa_ord0 + j], rope) == 0) {
+        if (qsa_state_init(g, max_cells, qp + (uint64_t) j * rest, s.qsa_states[s.qsa_ord0 + j],
+                           j == 0 || !s.kv_disk ? rope : &s.qsa_states[s.qsa_ord0], 0, s.kv_disk, (int) j) == 0) {
             qsa_set_kv_group(nullptr);
             s.kv_group = group.arena;
             session_release(s);
@@ -257,6 +268,7 @@ bool slot_state_remap(SessionState& s, std::string& err) {
 }
 
 void slot_state_zero(SessionState& s, const ModelGeometry& g, void* stream) {
+    if (s.kv_disk) s.kv_disk->reset_state();
     cudaStream_t cs = (cudaStream_t) stream;
     cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
     for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream);

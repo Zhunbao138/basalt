@@ -48,7 +48,14 @@ bool qsa_block_scores_tc(const float* pooled, int64_t pooled_stride, const float
 /// Whether qsa_block_scores_bf16 runs on the current device for these shapes (it opts in its shared memory once per device).
 bool qsa_block_scores_bf16_ready(const QsaShapes& s);
 bool qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
-                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
+                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
+                           const uint16_t* packed = nullptr);
+
+/// Reuse the scorer's exact BF16 operands across all tiles. Copy [0, kept)
+/// relative to first from a per-layer prefix, convert the rest from 128-wide FP32 rows,
+/// and retain the additional rows below retain for the next chunk.
+void qsa_pack_bf16(const float* pooled, int rows, uint16_t* packed, uint16_t* prefix,
+                   int kept, int retain, void* stream, int stride = 128, int first = 0);
 
 /// The prompt path's top-k as a partitioned radix select (adapted from NInfer's indexer select; qsa_topk_part.cu):
 /// the same ids as qsa_block_topk (block keys are unique: score order over the block index). Each 4096-block partition

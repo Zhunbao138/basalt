@@ -1,7 +1,16 @@
+#include "prompt_lease.hpp"
+#include "basalt/core/vmm.hpp"
+#include "basalt/platform/memory.hpp"
+#include "basalt/platform/protected_window.hpp"
+extern thread_local int kv_cap_rank;
+#include <cstdint>
+namespace basalt::core { int64_t qsa_kv_resident(); }
+extern thread_local int v2_scratch_fd;
 // src/models/qwen4exp/kernels/kv_disk.cpp - host lifecycle and DirectFile I/O worker for disk-backed KV (INT8 or FP16).
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 
 #include <cuda_runtime.h>
+#include "gpu_ring.cuh"
 
 #include <algorithm>
 #include <bit>
@@ -16,8 +25,253 @@
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
+// Linux O_DIRECT prefill pipeline, one instance per rank. Parallel read-ahead
+// into a 72 MiB pinned window. Before reusing a window, drain all CPU readers
+// and the CUDA stream that consumes it. No speculative KV is ever appended.
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <map>
+#include <thread>
+#include <unistd.h>
+#include <cerrno>
+namespace basalt::kernels {
+bool v2_start_bulk(GpuRing&,int,int,int,std::string&,const void*);
+void v2_bulk_read(GpuRing,int,int,int,cudaStream_t);
+void v2_bulk_unpack(GpuRing,const QsaAttnPools&,int,int,const uint16_t*,const uint16_t*,cudaStream_t);
+namespace {
+#include "prompt_tier.inc"
+struct Ahead {
+    PromptTier prompt;
+    static constexpr int Chunk=2048, Width=32, W=3, Window=Chunk*Width;
+    int fd=-1, layer=-1, first=0, count=0, jobs=0, assigned=0, done=0;
+    bool quit=false;
+    uint8_t* data=nullptr;
+    uint8_t* gpu=nullptr;
+    const uint16_t *ks=nullptr,*vs=nullptr;
+    std::mutex mu, lease;
+    std::condition_variable queued,finished;
+    int ready[Width]{};
+    std::array<std::thread,W> workers;
+    long long pref=0,consumed=0,read=0,late=0;
+#include "bulk_ahead.inc"
+    const void* key;
+    int page_base, layer_pages;
+    Ahead(int f, const void* owner, int base, int blocks) : fd(f), key(owner), page_base(base), layer_pages(blocks) {}
+    void init(){
+        if(auto* size=std::getenv("KV_BULK_MIB");size && std::atoi(size)){
+            init_bulk(std::atoi(size));return;
+        }
+        if(cudaHostAlloc(&data,size_t(Window)*1152,cudaHostAllocMapped)!=cudaSuccess ||
+           cudaHostGetDevicePointer(&gpu,data,0)!=cudaSuccess){
+            std::fprintf(stderr,"Cannot map prefill staging\n");std::abort();
+        }
+        for(auto& w:workers)w=std::thread([this]{run();});
+    }
+    void run(){
+        std::unique_lock<std::mutex> lk(mu);
+        while(true){
+            queued.wait(lk,[&]{return quit||assigned<jobs;});
+            if(quit)return;
+            int j=assigned++;
+            int local=j*Chunk, b=first+local, num=std::min(Chunk,count-local);
+            uint64_t off=uint64_t(layer*(kvwin::capacity()/10240)+page_base+b)*1024;
+            uint8_t* buf=data+local*1024;
+            auto* scales=data+Window*1024+local*128;
+            lk.unlock();
+            ssize_t n;
+            do {n=::pread(fd,buf,num*1024,off);}while(n<0&&errno==EINTR);
+            bool ok=n==num*1024;
+            if(ok && ks && vs) for(int i=0;i<num;++i) {
+                std::memcpy(scales+i*128,ks+(b+i)*32,64);
+                std::memcpy(scales+i*128+64,vs+(b+i)*32,64);
+            }
+            lk.lock();
+            ready[j]=ok?1:-1; ++done;
+            finished.notify_one();
+        }
+    }
+    void discard(){
+        if(bulk.owner){
+            if(layer>=0 && !status(io_stream))std::exit(2);
+            layer=-1;return;
+        }
+        std::unique_lock<std::mutex> lk(mu);
+        finished.wait(lk,[&]{return jobs==done;});
+        layer=-1;
+    }
+    void start(int l,int off,int n,const uint16_t* k,const uint16_t* v){
+        if(bulk.owner) {
+            if(layer>=0)discard();
+            layer=l;first=off;count=n;ks=k;vs=v;
+            fetch(l,off,n,io_stream);
+            cu(cudaEventRecord(event,io_stream),"signal read completion");
+            return;
+        }
+        std::lock_guard<std::mutex> lk(mu);
+        if(done!=jobs||n>Window||n<=0||l<0||l>=10||off<0||off>layer_pages-n)std::abort();
+        layer=l; first=off; count=n;ks=k;vs=v;
+        std::fill_n(ready,Width,0);
+        assigned=done=0;
+        read+=n;
+        jobs=(n+Chunk-1)/Chunk;
+        queued.notify_all();
+    }
+    bool get(int l,int blocks,const uint16_t* k,const uint16_t* v,
+             const QsaAttnPools& stage,KvDiskDev dev,void* stream,std::string& err){
+        if(bulk.owner)return restore(l,blocks,k,v,stage,static_cast<cudaStream_t>(stream),err);
+        int off=0;
+        while(off<blocks) {
+            int n=std::min(blocks-off,Window);
+            if(layer!=l||first!=off||count!=n||ks!=k||vs!=v) {
+                discard(); start(l,off,n,k,v);
+            } else {
+                consumed+=n;
+                std::lock_guard<std::mutex> lk(mu);
+                late+=jobs-done;
+            }
+            bool ok=true;
+            for(int j=0;j<jobs;++j) {
+                std::unique_lock<std::mutex> lk(mu);
+                finished.wait(lk,[&]{return ready[j]!=0;});
+                if(ready[j]!=1){ok=false;break;}
+                lk.unlock();
+                int i=j*Chunk;
+                dev.stage_codes=gpu+i*1024;
+                dev.stage_scales=reinterpret_cast<uint16_t*>(gpu+Window*1024+i*128);
+                kv_disk_unpack_to_stage(stage,off+i,std::min(Chunk,n-i),dev,stream);
+            }
+            discard();
+            auto rc=cudaStreamSynchronize(static_cast<cudaStream_t>(stream));
+            if(!ok || rc!=cudaSuccess){
+                err=ok?cudaGetErrorString(rc):"prefill direct read failed or incomplete";return false;
+            }
+            off+=n;
+        }
+        return true;
+    }
+    ~Ahead(){
+        if(bulk.owner){
+            discard();
+            close_slices();
+            cu(cudaEventDestroy(event),"release event");
+            cu(cudaStreamDestroy(io_stream),"release stream");
+            std::fprintf(stderr,"GPU_BULK rank=%d pages=%lld ops=%lld next=%lld reused=%lld late=%lld window=%d\n",rank,read,bulk_ops,pref,consumed,late,window);
+            gpu_ring_destroy(bulk);return;
+        }
+        {std::lock_guard<std::mutex> lk(mu);quit=true;queued.notify_all();}
+        for(auto& w:workers)if(w.joinable())w.join();
+        if(data) cudaFreeHost(data);
+        std::fprintf(stderr,"AHEAD issued=%lld next=%lld reused=%lld late_chunks=%lld\n",read,pref,consumed,late);
+    }
+};
+std::mutex ahead_mu;
+// Prompt history is staged one layer at a time. Keep one 72 MiB staging
+// window and three readers per rank, rather than per concurrent conversation.
+// The lease covers calls into get/start. A different slot drains in-flight
+// reads before replacing the descriptor, scales or page base.
+struct Binding {
+    std::shared_ptr<Ahead> pipe;
+    int fd, base, pages, rank;
+    bool share;
+};
+std::map<const void*,Binding> pipelines;
+struct Lease {
+    std::shared_ptr<Ahead> pipe;
+    std::unique_lock<std::mutex> guard;
+    explicit operator bool() const {return bool(pipe);}
+    Ahead* operator->() const {return pipe.get();}
+};
+Lease find_ahead(const void* k){
+    std::unique_lock<std::mutex> lk(ahead_mu);
+    const auto it=pipelines.find(k);
+    if(it==pipelines.end()) return {};
+    const Binding b=it->second;
+    lk.unlock();
+    Lease use{b.pipe, std::unique_lock<std::mutex>(b.pipe->lease)};
+    if (use->key!=k) {
+        use->discard();
+        use->key=k;
+        use->fd=b.fd;
+        use->page_base=b.base;
+        use->layer_pages=b.pages;
+    }
+    return use;
+}
+void add_ahead(const void* key,int fd,int base,int pages){
+    auto enabled=[](const char* k){auto v=std::getenv(k); return v && atoi(v)!=0;};
+    if(!enabled("V2_PIPELINE"))return;
+    int rank=-1;
+    if(cudaGetDevice(&rank)!=cudaSuccess)std::abort();
+    const bool share=enabled("BKV_STAGING") && !enabled("KV_BULK_MIB") && !enabled("MISS_WORKSPACE");
+    std::lock_guard<std::mutex> lk(ahead_mu);
+    std::shared_ptr<Ahead> a;
+    if (share) for(const auto& entry:pipelines) {
+        auto& b=entry.second;
+        if (b.share && rank==b.rank) {a=b.pipe; break;}
+    }
+    if (!a) {
+        a=std::make_shared<Ahead>(fd,key,base,pages);a->init();
+        if(share)a->prompt.open(rank,pages);
+        std::fprintf(stderr,"PREFILL_PIPE rank=%d shared=%d pages=%d\n",rank,int(share),a->window);
+    }
+    pipelines.emplace(key,Binding{std::move(a),fd,base,pages,rank,share});
+}
+}
+// The owner drains the prefill stream before this export and retires the
+// decode binding before any subsequent prompt can reclaim it.
+bool prompt_view(const void* key,const uint8_t*& host,PromptPages& layout) {
+    auto lease=find_ahead(key);
+    if(!lease || lease->prompt.history.find(key)<0 || !lease->prompt.mapped)return false;
+    const auto& p=lease->prompt;
+    host=p.buf; layout.mapped=p.mapped;
+    layout.planes=p.planes;layout.pages=p.pages;layout.chunks=p.pages/PromptPages::group;
+    p.history.export_ranges(layout,p.bands);
+    return true;
+}
+// Reuse the 72 MiB prefill staging buffer. No additional pinned mirror.
+int miss_window(const void* key){
+    auto p=find_ahead(key);
+    return p?p->window:65536;
+}
+bool miss_next(const void* key,int layer,int off,int n,const uint8_t*& data){
+    auto p=find_ahead(key);
+    if(!p || n>p->window)return false;
+    p->discard();
+    p->start(layer,off,n,nullptr,nullptr);
+    p->discard();
+    for(int i=0;i<p->jobs;++i)if(p->ready[i]!=1)return false;
+    data=p->gpu;
+    return true;
+}
+void miss_drop(const void*,const void*);
+void pp_release(const void* key){
+    std::unique_lock<std::mutex> lk(ahead_mu);
+    const auto it=pipelines.find(key);
+    if (it==pipelines.end()) return;
+    auto a=it->second.pipe;
+    pipelines.erase(it);
+    lk.unlock();
+    std::lock_guard<std::mutex> guard(a->lease);
+    if (a->key==key) { a->discard(); a->key=nullptr; }
+    a->prompt.history.release(key);
+}
+}
+
 
 namespace basalt::kernels {
+void v2_begin(const void*,int,int,int64_t,int64_t,int,int,uint8_t*,int,KvDiskBacking*);
+void v2_scales(const void*,int,uint16_t*,uint16_t*,size_t);
+void v2_end(const void*);
+bool v2_write_stage(const void*,const QsaAttnPools&,int64_t,int64_t,const KvDiskDev&,uint64_t,void*,std::string&);
+bool v2_write_tail(const void*,const void*,int64_t,uint64_t,std::string&);
+uint8_t* nn_host(const void*,int);
+void nn_stage(const void*,int,const QsaAttnPools&,int,void*);
 namespace {
 
 constexpr int64_t kFlushBatchBlocks = kKvDiskFlushBatchBlocks;   // 1 MiB contiguous aligned DirectFile writes
@@ -97,7 +351,7 @@ void free_direct_mapped(uint8_t*& h, uint8_t*& d) {
 KvDiskBacking::~KvDiskBacking() { release(); }
 
 bool KvDiskBacking::init(const std::string& dir, int n_layers, int64_t max_blocks, const QsaShapes& s, std::string& err,
-                         int64_t ring_blocks, int64_t staging_blocks, int fmt) {
+                         int64_t ring_blocks, int64_t staging_blocks, int fmt, int disk_slot) {
     release();
 
     if (dir.empty()) {
@@ -108,15 +362,14 @@ bool KvDiskBacking::init(const std::string& dir, int n_layers, int64_t max_block
         err = "kv_disk: invalid dimensions for backing store";
         return false;
     }
-    if (fmt != kKvInt8 && fmt != kKvF16) {
-        err = "kv_disk: unsupported KV format for disk backing (int8 or fp16 only)";
+    if (fmt != kKvQ4 || s.head_dim!=256 || s.n_head_kv!=1 || s.page_size!=4) {
+        err = "kv_disk: expected TP2 NVFP4, HD256 and 4-cell pages";
         return false;
     }
 
     const int64_t rows = (int64_t) s.n_head_kv * (int64_t) s.page_size;
-    const int elem_bytes = fmt == kKvF16 ? 2 : 1;
-    const int half_codes = (int) (rows * (int64_t) s.head_dim * elem_bytes);   // K (or V): bytes of one block's half
-    const int scale_elems = fmt == kKvInt8 ? (int) (rows * ((int64_t) s.head_dim / KV_Q8_GROUP)) : 0;
+    const int half_codes = int(rows*s.head_dim/2);
+    const int scale_elems = int(rows*s.head_dim/32);
     const int half_scales = scale_elems * (int) sizeof(uint16_t);
     const int64_t page_bytes = (int64_t) half_codes * 2;   // one block: K + V (INT8 4096 B, FP16 8192 B)
     if (half_codes % 16 != 0 || half_scales % 16 != 0) {
@@ -135,6 +388,14 @@ bool KvDiskBacking::init(const std::string& dir, int n_layers, int64_t max_block
     const char sep = (dir.back() == '/' || dir.back() == '\\') ? '\0' : '/';
     file_path_ = sep ? (dir + sep + name_buf) : (dir + name_buf);
 
+    if(n_layers!=10 || (max_blocks!=262144 && max_blocks!=131072 && max_blocks!=65536) || page_bytes!=1024 ||
+       disk_slot<0 || disk_slot>=16 ||
+       uint64_t(disk_slot+1)*max_blocks>kvwin::capacity()/10240 ||
+       (std::getenv("NN_HOT") && std::atoi(std::getenv("NN_HOT"))) ||
+       cudaGetDevice(&kv_cap_rank)!=cudaSuccess || (kv_cap_rank!=0 && kv_cap_rank!=1)) {
+        kv_cap_rank=-1;
+        err="bounded KV: require TP2 Qwen4 256K/512K/1M NVFP4 and no host mirror";return false;
+    }
     if (!file_.create_rw_exclusive(file_path_, err, kDirectWorkers)) {
         // exclusive create: a false here means we did not create the file (it already existed, or the create
         // failed), so there is nothing of ours to remove.
@@ -144,6 +405,7 @@ bool KvDiskBacking::init(const std::string& dir, int n_layers, int64_t max_block
 
     n_layers_ = n_layers;
     max_blocks_ = max_blocks;
+    disk_slot_ = disk_slot;
     ring_blocks_ = ring_blocks;
     staging_blocks_ = staging_blocks;
     shapes_ = s;
@@ -214,12 +476,80 @@ bool KvDiskBacking::init(const std::string& dir, int n_layers, int64_t max_block
     run_scratch_.reserve((size_t) staging_blocks_);
 
     layers_.assign((size_t) n_layers_, LayerState{});
+    const int snapshot = PromptTier::number("BKV_SNAPSHOT", 0, 2);
+    // The 256K profile has 65536 pages. Use the same whole-page
+    // host partition when explicitly running the three-tier snapshot.
+    if (snapshot && (max_blocks_ >= 131072 || (max_blocks_ == 65536 && snapshot == 2))) {
+        const int mib = PromptTier::number("BKV_HOST_MIB", 0, 24576);
+        const int slots = PromptTier::number("BKV_BAND_SLOTS", 1, 16);
+        if (slots <= disk_slot_ || (mib && (PromptTier::number("V2_PAGES", 0, 32) ||
+                                         PromptTier::number("KV_BULK_MIB", 0, 1024)))) {
+            err="invalid mapped KV partition"; cleanup_on_fail(); return false;
+        }
+        // Reserve whole pages per layer, rounded down to the host mapping
+        // granularity. Never allocate capacity for another slot by mistake.
+        hot_pages_ = std::min<int64_t>(max_blocks_, (mib / slots / n_layers_ / 2) * 2048);
+        if (hot_pages_) {
+            const uint64_t bytes=uint64_t(hot_pages_)*n_layers_*1024;
+            if (platform::available_memory() < bytes + (3584ull<<20)) {
+                err="insufficient host memory for KV partition"; cleanup_on_fail(); return false;
+            }
+            hot_codes_=core::vmm::alloc_host(bytes,mapped_bytes_,false);
+            if (!hot_codes_) {
+                err="cannot map KV prefix"; cleanup_on_fail(); return false;
+            }
+            actual_bytes_.pinned+=mapped_bytes_;
+        }
+        basalt::log::info("basalt", "KV_PARTITION slot=%d pages=%lld mapped=%llu spill_pages=%lld",
+            disk_slot_,(long long)hot_pages_,(unsigned long long)mapped_bytes_,(long long)(max_blocks_-hot_pages_));
+    }
+    v2_begin(d_doorbell_,v2_scratch_fd,n_layers_,max_blocks_,page_bytes_,int(basalt::core::qsa_kv_resident()/4),disk_slot_,hot_codes_,int(hot_pages_),this);
+    if(page_bytes_==1024) add_ahead(d_doorbell_,v2_scratch_fd,disk_slot_*int(max_blocks_),int(max_blocks_));
     error_latched_.store(false, std::memory_order_relaxed);
     stop_requested_.store(false, std::memory_order_relaxed);
     initialized_.store(true, std::memory_order_release);
 
     worker_ = std::thread(&KvDiskBacking::worker_loop, this);
     return true;
+}
+
+// Both cards and the owner of the read-only prompt view are quiescent.
+// Drop clean replicas before taking memory away from a live FP32 index.
+// Authoritative per-slot RAM prefixes, scales and SSD pages never move.
+void detach_prompt(const void*);
+bool KvDiskBacking::trim_prompt(std::string& err) {
+    auto p=find_ahead(d_doorbell_);
+    if (!p || !p->prompt.buf || p->prompt.bands) return true;
+    auto& w=p->prompt;
+    int dev=-1;
+    if (cudaGetDevice(&dev)!=cudaSuccess || dev!=w.rank) {
+        err="unexpected rank while reducing the prompt window";return false;
+    }
+    p->discard();
+    detach_prompt(d_doorbell_);
+    if (cudaFreeHost(w.buf)!=cudaSuccess) {
+        err="cannot release prompt replicas";return false;
+    }
+    const int old=w.layers;
+    w.buf=w.mapped=nullptr;
+    w.history=PromptLease{};
+    w.planes=w.layers=0;
+    // The last two planes are also replicas. Release them on a later
+    // pressure event instead of denying a slot or swapping out the host.
+    if (old>2) w.open(dev,int(max_blocks_),2);
+    std::fprintf(stderr,"PROMPT_TRIM rank=%d from=%d to=%d slot=%d\n",dev,old,w.layers,disk_slot_);
+    return true;
+}
+
+// Both a live session destructor and the final TP peer drain retire
+// their pool. Report and free the mapping at this common boundary.
+void KvDiskBacking::retire_prefix(int rank) {
+    if (!hot_codes_) return;
+    const auto c=counters();
+    basalt::log::info("basalt","KV_PLACEMENT slot=%d rank=%d ram_writes=%llu file_writes=%llu",
+        disk_slot_,rank,(unsigned long long)ram_writes_,(unsigned long long)c.disk_writes);
+    core::vmm::free_host(hot_codes_,mapped_bytes_);
+    hot_codes_=nullptr; hot_pages_=0; mapped_bytes_=ram_writes_=0;
 }
 
 void KvDiskBacking::release() {
@@ -231,6 +561,8 @@ void KvDiskBacking::release() {
         worker_.join();
     }
 
+    v2_end(d_doorbell_);
+    retire_prefix(-1);
     file_.close();
     file_path_.clear();
 
@@ -271,6 +603,10 @@ void KvDiskBacking::release() {
 }
 
 void KvDiskBacking::publish_flushed(int layer, int64_t blocks) {
+    if(blocks<layers_[(size_t)layer].flushed_blocks && d_doorbell_) {
+        miss_drop(d_doorbell_,nullptr);
+        if(auto pipe=find_ahead(d_doorbell_))pipe->prompt.history.trim(d_doorbell_,layer,blocks);
+    }
     layers_[(size_t) layer].flushed_blocks = blocks;
     if (h_flushed_blocks_ != nullptr) {
         std::atomic_thread_fence(std::memory_order_release);
@@ -306,12 +642,16 @@ bool KvDiskBacking::register_layer(int layer, int8_t* ring_k, int8_t* ring_v, ui
     actual_bytes_.pageable += (uint64_t) (L.h_k_scale.size() + L.h_v_scale.size()) * sizeof(uint16_t);
     registered_ring_bytes_ += (uint64_t) ring_blocks_ * ((uint64_t) page_bytes_ + 2ull * (uint64_t) half_scale_bytes_);
     publish_flushed(layer, 0);
+    v2_scales(d_doorbell_, layer, L.h_k_scale.data(), L.h_v_scale.data(),L.h_k_scale.size()*sizeof(uint16_t));
     L.registered = true;
     return true;
 }
 
 uint64_t KvDiskBacking::file_offset(int layer, int64_t block_id) const {
-    return (uint64_t) ((layer * max_blocks_) + block_id) * (uint64_t) page_bytes_;
+    // Fixed layer extents within a bounded per-rank FD. A second slot can
+    // never address the first slot's sector range through this layout.
+    if (layer < 0 || layer >= n_layers_ || block_id < 0 || block_id >= max_blocks_) std::abort();
+    return uint64_t(layer * (kvwin::capacity()/10240) + disk_slot_ * max_blocks_ + block_id) * page_bytes_;
 }
 
 bool KvDiskBacking::flush_committed(int layer, int64_t upto_blocks, std::string& err) {
@@ -325,6 +665,7 @@ bool KvDiskBacking::flush_committed(int layer, int64_t upto_blocks, std::string&
         return false;
     }
     if (upto_blocks <= L.flushed_blocks) return true;
+    if(auto p=find_ahead(d_doorbell_);p&&p->layer==layer) p->discard();
     if (upto_blocks > max_blocks_) {
         err = "kv_disk: upto_blocks exceeds max_blocks";
         latch_error(err);
@@ -354,15 +695,22 @@ bool KvDiskBacking::flush_committed(int layer, int64_t upto_blocks, std::string&
                             L.ring_vs + (size_t) slot * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
             }
         }
-        if (!file_.write_all(file_offset(layer, cur), h_flush_buf_, (uint32_t) (n * page_bytes_), err)) {
+        const int64_t ram = std::clamp<int64_t>(hot_pages_-cur, 0, n);
+        if (ram) {
+            std::memcpy(hot_at(layer,cur),h_flush_buf_,ram*page_bytes_);
+            ram_writes_+=ram;
+        }
+        if (n>ram && !v2_write_tail(d_doorbell_, h_flush_buf_+ram*page_bytes_, n-ram, file_offset(layer, cur+ram), err)) {
             latch_error(err);
             return false;
         }
+        if(auto* hot=nn_host(d_doorbell_,layer))
+            std::memcpy(hot+(cur)*page_bytes_,h_flush_buf_,n*page_bytes_);
         {
             std::lock_guard<std::mutex> lk(cnt_mu_);
-            counters_.disk_writes += (uint64_t) n;
-            counters_.bytes_written += (uint64_t) n * page_bytes_;
-            counters_.write_batches += 1;
+            counters_.disk_writes += (uint64_t)(n-ram);
+            counters_.bytes_written += (uint64_t)(n-ram) * page_bytes_;
+            counters_.write_batches += n>ram;
         }
         cur += n;
     }
@@ -395,14 +743,29 @@ bool KvDiskBacking::flush_from_stage(int layer, const QsaAttnPools& stage, int64
 
     const KvDiskDev dev = dev_for_layer(layer);
     int64_t off = 0;
+    if(auto p=find_ahead(d_doorbell_)) {
+        if(p->layer==layer)p->discard();
+        // This stream is drained by v2_write_stage before the caller can
+        // start another prefill. Mirror only committed whole prompt pages.
+        if(!p->prompt.append(d_doorbell_,disk_slot_,layer,stage,b0,count,stream)) {
+            err="kv_disk: prompt mirror copy failed";latch_error(err);return false;
+        }
+    }
     while (off < count) {
-        const int64_t n = std::min<int64_t>(staging_blocks_, count - off);
-        kv_disk_pack_from_stage(stage, off, n, dev, stream);
-        const cudaError_t se = cudaStreamSynchronize(static_cast<cudaStream_t>(stream));
-        if (se != cudaSuccess) {
-            err = std::string("kv_disk: stage pack sync: ") + cudaGetErrorString(se);
-            latch_error(err);
-            return false;
+        const int64_t first=b0+off;
+        const int64_t extent=std::min<int64_t>(staging_blocks_, count-off);
+        const int64_t ram=std::clamp<int64_t>(hot_pages_-first, 0, extent);
+        const int64_t n=ram ? ram : extent;
+        if (ram) {
+            auto part=dev;
+            part.stage_codes=hot_at(layer,first);
+            kv_disk_pack_from_stage(stage,off,n,part,stream);
+            if (cudaStreamSynchronize(static_cast<cudaStream_t>(stream))!=cudaSuccess) {
+                err="mapped KV prefix pack failed";latch_error(err);return false;
+            }
+            ram_writes_+=ram;
+        } else if (!v2_write_stage(d_doorbell_,stage,off,n,dev,file_offset(layer,b0+off),stream,err)) {
+            latch_error(err);return false;
         }
 
         if (half_scale_elems_ > 0) {
@@ -415,22 +778,26 @@ bool KvDiskBacking::flush_from_stage(int layer, const QsaAttnPools& stage, int64
             }
         }
 
-        if (!file_.write_all(file_offset(layer, b0 + off), h_stage_codes_, (uint32_t) (n * page_bytes_), err)) {
-            latch_error(err);
-            return false;
-        }
-
         {
             std::lock_guard<std::mutex> lk(cnt_mu_);
-            counters_.disk_writes += (uint64_t) n;
-            counters_.bytes_written += (uint64_t) n * page_bytes_;
-            counters_.write_batches += 1;
+            counters_.disk_writes += (uint64_t)(n-ram);
+            counters_.bytes_written += (uint64_t)(n-ram) * page_bytes_;
+            counters_.write_batches += n>ram;
         }
         off += n;
     }
 
     publish_flushed(layer, b0 + count);
     return true;
+}
+
+bool KvDiskBacking::has_prompt_prefix(int layer, int64_t blocks) const {
+    if (layer < 0 || layer >= n_layers_ || blocks <= 0 || blocks > max_blocks_ ||
+        blocks > layers_[layer].flushed_blocks) return false;
+    auto pipe = find_ahead(d_doorbell_);
+    if (!pipe || layer >= pipe->prompt.layers) return false;
+    const auto& lease = pipe->prompt.history;
+    return lease.writer == disk_slot_ && lease.covers(d_doorbell_, layer, blocks);
 }
 
 bool KvDiskBacking::stage_to_device(int layer, const QsaAttnPools& stage, int64_t n_blocks, void* stream,
@@ -448,10 +815,45 @@ bool KvDiskBacking::stage_to_device(int layer, const QsaAttnPools& stage, int64_
 
     const KvDiskDev dev = dev_for_layer(layer);
     const int64_t disk_end = std::min(n_blocks, L.flushed_blocks);
+    if(auto p=find_ahead(d_doorbell_); p && !first_block && disk_end==n_blocks && disk_end>0 && (!hot_pages_ || p->prompt.history.covers(d_doorbell_,layer,n_blocks))){
+        if(p->prompt.history.covers(d_doorbell_,layer,n_blocks)) {
+            if(p->layer==layer)p->discard();
+            int first=layer<p->prompt.bands?0:p->prompt.history.offset(d_doorbell_);
+            if(!p->prompt.transfer(false,disk_slot_,layer,stage,first,int(n_blocks),stream)){
+                err="kv_disk: prompt staging failed";latch_error(err);return false;
+            }
+            p->prompt.served+=n_blocks;
+            return true;
+        }
+        if(nn_host(d_doorbell_,layer)){
+            nn_stage(d_doorbell_,layer,stage,int(n_blocks),stream);
+        }else if(!p->get(layer,int(n_blocks),L.h_k_scale.data(),L.h_v_scale.data(),stage,dev,stream,err)){
+            latch_error(err);return false;
+        }
+        if(layer+1<n_layers_ && !nn_host(d_doorbell_,layer+1) &&
+           !p->prompt.history.covers(d_doorbell_,layer+1,n_blocks)){
+            const auto& nxt=layers_[layer+1];
+            if(nxt.registered && nxt.flushed_blocks>=n_blocks){
+                const int n=std::min<int>(n_blocks,p->window);
+                p->start(layer+1,0,n,nxt.h_k_scale.data(),nxt.h_v_scale.data());
+                p->pref+=n;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(cnt_mu_);
+            if(nn_host(d_doorbell_,layer))return true;
+            counters_.disk_reads+=n_blocks;
+            counters_.bytes_read+=n_blocks*page_bytes_;
+            counters_.read_batches+=(n_blocks+Ahead::Chunk-1)/Ahead::Chunk;
+        }
+        return true;
+    }
     int64_t off = first_block;
     while (off < disk_end) {
         const int64_t n = std::min<int64_t>(staging_blocks_, disk_end - off);
-        if (!file_.read_all(file_offset(layer, off), h_stage_codes_, (uint32_t) (n * page_bytes_), err)) {
+        const int64_t ram=std::clamp<int64_t>(hot_pages_-off,0,n);
+        if (ram) std::memcpy(h_stage_codes_,hot_at(layer,off),ram*page_bytes_);
+        if (n>ram && !file_.read_all(file_offset(layer,off+ram), h_stage_codes_+ram*page_bytes_, (uint32_t)((n-ram)*page_bytes_),err)) {
             latch_error(err);
             return false;
         }
@@ -473,8 +875,8 @@ bool KvDiskBacking::stage_to_device(int layer, const QsaAttnPools& stage, int64_
         }
         {
             std::lock_guard<std::mutex> lk(cnt_mu_);
-            counters_.disk_reads += (uint64_t) n;
-            counters_.bytes_read += (uint64_t) n * page_bytes_;
+            counters_.disk_reads += (uint64_t)(n-ram);
+            counters_.bytes_read += (uint64_t)(n-ram) * page_bytes_;
             counters_.read_batches += 1;
         }
         off += n;
@@ -606,7 +1008,8 @@ bool KvDiskBacking::prepare_decode_pos(int64_t pos, int64_t page_size, bool& rew
         if (!L.registered || blk >= L.flushed_blocks) continue;
         rewound = true;
         if (partial) {
-            if (!file_.read_all(file_offset(l, blk), h_flush_buf_, (uint32_t) page_bytes_, err)) {
+            if (blk<hot_pages_) std::memcpy(h_flush_buf_,hot_at(l,blk),page_bytes_);
+            else if (!file_.read_all(file_offset(l, blk), h_flush_buf_, (uint32_t) page_bytes_, err)) {
                 latch_error(err);
                 return false;
             }
@@ -631,6 +1034,7 @@ bool KvDiskBacking::prepare_decode_pos(int64_t pos, int64_t page_size, bool& rew
 }
 
 void KvDiskBacking::reset_state() {
+    if(auto p=find_ahead(d_doorbell_)) p->discard();
     error_latched_.store(false, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(err_mu_);
@@ -646,6 +1050,7 @@ void KvDiskBacking::reset_state() {
 }
 
 void KvDiskBacking::rewind_blocks(int layer, int64_t new_blocks) {
+    if(auto p=find_ahead(d_doorbell_);p&&p->layer==layer) p->discard();
     if (layer >= 0 && layer < (int) layers_.size())
         publish_flushed(layer, std::min(layers_[(size_t) layer].flushed_blocks, std::max<int64_t>(0, new_blocks)));
 }
@@ -798,7 +1203,16 @@ void KvDiskBacking::handle_read_batch(uint32_t layer, uint32_t count) {
     if (!sorted) std::sort(miss_scratch_.begin(), miss_scratch_.end());
 
     run_scratch_.clear();
-    for (uint32_t r = 0; r < count;) {
+    while (scales_done < count && (miss_scratch_[scales_done]>>32)<uint64_t(hot_pages_)) {
+        const auto i=scales_done++;
+        const auto blk=miss_scratch_[i]>>32;
+        std::memcpy(h_stage_codes_ + size_t(i)*1024,hot_at(layer,blk),1024);
+        std::memcpy(h_stage_scales_ + size_t(i)*64,L.h_k_scale.data()+blk*32,64);
+        std::memcpy(h_stage_scales_ + size_t(i)*64+32,L.h_v_scale.data()+blk*32,64);
+        if (!sorted) h_miss_slots_[i]=int32_t(miss_scratch_[i]&0xffffffffull);
+    }
+    const uint32_t local=scales_done;
+    for (uint32_t r = local; r < count;) {
         const int32_t start_blk = (int32_t) (miss_scratch_[r] >> 32);
         uint32_t len = 1;
         while (r + len < count && len < kMaxCoalesceBlocks &&
@@ -893,8 +1307,8 @@ void KvDiskBacking::handle_read_batch(uint32_t layer, uint32_t count) {
 
     {
         std::lock_guard<std::mutex> lk(cnt_mu_);
-        counters_.disk_reads += (uint64_t) count;
-        counters_.bytes_read += (uint64_t) count * page_bytes_;
+        counters_.disk_reads += (uint64_t)(count-local);
+        counters_.bytes_read += (uint64_t)(count-local) * page_bytes_;
         counters_.read_batches += 1;
     }
 }

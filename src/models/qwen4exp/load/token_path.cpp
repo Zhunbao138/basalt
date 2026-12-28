@@ -286,6 +286,12 @@ int token_path(Context& context) {
                 basalt::log::error("basalt generate", "TP=2 rank 1 residency table failed");
                 return 1;
             }
+            const int64_t expected = g.n_layers * g.n_expert;
+            if (expected <= 0 || resident != expected || res1 != expected) {
+                basalt::log::error("basalt generate", "incomplete TP=2 expert tables %lld/%lld and %lld/%lld",
+                                   (long long) resident, (long long) expected, (long long) res1, (long long) expected);
+                return 1;
+            }
             basalt::log::info("basalt generate", "TP=2 MoE residency: rank 0 %lld + rank 1 %lld half-experts (100%% resident on both GPUs, 0 misses)",
                               (long long) resident, (long long) res1);
         }
