@@ -293,11 +293,12 @@ void tp_read_early(const KvStreamMap* maps,const KvDiskDev* disk,const IndexHint
     if(!flash_grid(maps,disk,count,layer,seg,g,state))return;
     for (int j=0;j<count;++j) {
         const auto& h=hints.slot[j];
+        const auto& pool=*state[j].pool;
         if (h.bits!=8 || !h.words || !h.end || !h.scale_error || h.capacity!=65536 ||
-            !disk[j].flushed_blocks || !state[j].pool->policy) return;
+            !disk[j].flushed_blocks || pool.blocks!=h.capacity || maps[j].n_slots!=5120 ||
+            pool.prefix<0 || pool.prefix>=h.capacity) return;
         p.candidates[j]=&g.job[j].q->early;
-        p.first[j]=state[j].pool->prefix;
-        if(p.first[j]>=h.capacity) return;
+        p.first[j]=pool.prefix;
         p.flushed[j]=disk[j].flushed_blocks;
     }
     tp_select_early(p,count,query,steps,12,stream);

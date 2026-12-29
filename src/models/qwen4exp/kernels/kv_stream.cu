@@ -1662,6 +1662,8 @@ void v2_begin(const void* key,int fd,int layers,int64_t blocks,int64_t bytes,int
     p.disk_slot=disk_slot;
     p.device=dev;
     p.blocks=int(blocks);
+    // Placement is shared by exact reads, speculative reads and eviction.
+    p.prefix=resident;
 
     p.warm=std::clamp(std::getenv("V2_WARM")?atoi(std::getenv("V2_WARM")):16,0,30);
     p.budget=std::clamp(std::getenv("V2_PAGES")?atoi(std::getenv("V2_PAGES")):0,0,Budget);
@@ -1725,7 +1727,6 @@ void v2_begin(const void* key,int fd,int layers,int64_t blocks,int64_t bytes,int
     if(blocks==65536 && Slots==5120 && !p.budget && !p.split_at &&
        DepotOwner::knob("BKV_MAIN_NEURAL",0,0,1) &&
        DepotOwner::knob("BKV_REQUIRED_SLOTS",0,0,16)==12){
-        p.prefix=resident;
         mf_ok(cudaMalloc(&p.policy,sizeof(PolicyState)),"main neural state");
         mf_ok(cudaMemset(p.policy,0,sizeof(PolicyState)),"reset main neural state");
     }
