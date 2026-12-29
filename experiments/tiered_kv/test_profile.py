@@ -4,8 +4,9 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
-from launch import ROOT, configuration, select
+from launch import ROOT, available_pair_mib, configuration, select
 
 sys.path.insert(0, str(ROOT))
 from serve.engine.anonymous_kv import kv_files
@@ -51,6 +52,40 @@ class ProfileTests(unittest.TestCase):
                 self.assertEqual(env["BKV_PF_LIMIT"], "2")
                 self.assertEqual(env["BKV_HOST_GROW"], "1")
                 self.assertIn("--kv-disk", opts)
+
+    def test_pair_requires_known_memory_on_both_gpus(self):
+        with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "0,1"}):
+            with mock.patch("serve.util.vram.free_mib", side_effect=[15800, 15744]):
+                self.assertEqual(available_pair_mib(), 15744)
+            with mock.patch("serve.util.vram.free_mib", side_effect=[15800, None]):
+                self.assertEqual(available_pair_mib(), 0)
+        with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "3,2"}):
+            self.assertEqual(available_pair_mib(), 0)
+
+    def test_elastic_ram_index(self):
+        for host, gpu, bits, prefix in [(32255, 15744, 8, 4), (32256, 15743, 8, 4),
+                                         (32256, 15744, 12, 2), (40000, 0, 8, 4)]:
+            with self.subTest(host=host, gpu=gpu):
+                plan = select(12, host, pair_mib=gpu)
+                self.assertEqual(plan.mode, "ram")
+                self.assertEqual((plan.bits, plan.index), (bits, prefix))
+                self.assertGreaterEqual(plan.spare, 4352)
+                opts, knobs = configuration(plan, 12, None)
+                self.assertNotIn("--kv-disk", opts)
+                self.assertEqual(knobs["BKV_INDEX_MIB"], str(prefix))
+                self.assertEqual(knobs["BKV_BITS"], str(bits))
+                self.assertEqual(knobs["BKV_DIRECT_CUT"], "112")
+                self.assertEqual(knobs["BKV_ELASTIC_INDEX"], "1")
+                self.assertEqual(opts[opts.index("--expert-cache") + 1], "10240")
+        high = select(12, 40000, pair_mib=16000)
+        self.assertEqual(select(12, 40000).spare - high.spare, 280)
+
+    def test_ssd_selector_uses_int8(self):
+        for plan in [select(12, 31743, pair_mib=16000), select(12, 40000, pair_mib=16000, force_ssd=True)]:
+            self.assertEqual(plan.mode, "ssd")
+            self.assertEqual((plan.bits, plan.index), (8, 4))
+            _, knobs = configuration(plan, 12, ROOT)
+            self.assertEqual(knobs["BKV_BITS"], "8")
 
     def test_disk_exercise(self):
         self.assertEqual(select(12, 48000, force_ssd=True).host_mib, 7440)

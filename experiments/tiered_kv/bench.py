@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 
-from launch import ROOT, select, configuration
+from launch import ROOT, available_pair_mib, select, configuration
 
 sys.path.insert(0, str(ROOT))
 from serve.engine.anonymous_kv import kv_files
@@ -114,7 +114,9 @@ def main():
         p.error("--active must be between 1 and --slots")
     free = next(int(s.split()[1]) // 1024 for s in Path("/proc/meminfo").read_text().splitlines()
                 if s.startswith("MemAvailable:"))
-    plan = select(args.slots, free if args.budget_mib is None else min(free, args.budget_mib), force_ssd=args.force_ssd)
+    pair = available_pair_mib() if args.slots == 12 and not args.force_ssd else 0
+    budget = free if args.budget_mib is None else min(free, args.budget_mib)
+    plan = select(args.slots, budget, force_ssd=args.force_ssd, pair_mib=pair)
     opts, knobs = configuration(plan, args.slots, args.scratch)
     opts[opts.index("--prompt-cache") + 1] = "0"
     # Keep the prompt chunk and sampling identical to the stock v0.12.0 runs.
@@ -157,7 +159,7 @@ def main():
             raise RuntimeError("Failed GPU residency audit")
         if active == 12 and not any("phase=batch width=12 mask=fff " in line for line in audits):
             raise RuntimeError("No simultaneous 12-way decode observed")
-    print(json.dumps(dict(mode=plan.mode, host_mib=plan.host_mib, expert_audits=len(audits), **result), indent=2))
+    print(json.dumps(dict(mode=plan.mode, index_bits=plan.bits, host_mib=plan.host_mib, expert_audits=len(audits), **result), indent=2))
     if not all(result["exact"]):
         sys.exit("Output differs from the recorded baseline")
 

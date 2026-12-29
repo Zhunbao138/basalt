@@ -6,6 +6,8 @@ import sys
 from dataclasses import dataclass
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 
 @dataclass(frozen=True)
@@ -16,9 +18,18 @@ class Plan:
     host_mib: int
     checkpoints: int
     spare: int
+    bits: int
 
 
-def select(slots, free, *, force_ssd=False):
+def available_pair_mib():
+    """Use physical NVML indices only for an unambiguous TP2 pair."""
+    if os.environ.get("CUDA_VISIBLE_DEVICES", "0,1") != "0,1":
+        return 0
+    from serve.util.vram import free_mib
+    return min(free_mib(i) or 0 for i in (0, 1))
+
+
+def select(slots, free, *, force_ssd=False, pair_mib=0):
     """Sizes in MiB per machine except host_mib, the KV prefix per rank."""
     if force_ssd and slots != 12:
         raise ValueError("The forced NVFP4 SSD profile requires 12 slots")
@@ -28,7 +39,7 @@ def select(slots, free, *, force_ssd=False):
     if slots == 1:
         if free < 10240:
             raise ValueError("Less than 10 GiB of available memory")
-        return Plan("gpu", 0, 0, 0, checkpoints, free - 6144)
+        return Plan("gpu", 0, 0, 0, checkpoints, free - 6144, 0)
 
     resident, index = {8: (49152, 8), 12: (20480, 4)}[slots]
     # Allow room for mapped index rows on both ranks, the runtime and checkpoints.
@@ -40,7 +51,13 @@ def select(slots, free, *, force_ssd=False):
         # index tails. Reserve two private tails and round up to 31 GiB.
         after += (slots - 2) * 10 * 26
     if not force_ssd and after >= guard and (slots != 12 or free >= 31744):
-        return Plan("ram", resident, index, 0, checkpoints, after)
+        if slots == 12 and free >= 32256 and pair_mib >= 15744:
+            # Moving 2 MiB of FP32 per layer to the shared host tail
+            # costs one copy per slot plus the two private copies.
+            extra = (slots + 2) * 10 * 2
+            if after - extra >= guard:
+                return Plan("ram", resident, 2, 0, checkpoints, after - extra, 12)
+        return Plan("ram", resident, index, 0, checkpoints, after, 8 if slots == 12 else 12)
 
     # Keep scales and ten rotating prompt planes. A step covers 8192 tokens per slot.
     after = free - overhead - 160 * slots - 1440
@@ -48,7 +65,7 @@ def select(slots, free, *, force_ssd=False):
     prefix = min(31 * step, (after - guard) // (2 * step) * step)
     if prefix < step:
         raise ValueError(f"Need at least {free - after + guard + 2 * step} MiB available for {slots} slots")
-    return Plan("ssd", 20480, index, prefix, checkpoints, after - 2 * prefix)
+    return Plan("ssd", 20480, index, prefix, checkpoints, after - 2 * prefix, 8 if slots == 12 else 12)
 
 
 def configuration(plan, slots, scratch):
@@ -66,7 +83,7 @@ def configuration(plan, slots, scratch):
         else:
             knobs.update(BKV_MAIN_NEURAL=1, BKV_PF_LIMIT=2, BKV_HOST_GROW=1)
     if plan.mode != "gpu":
-        knobs.update(BKV_INDEX_MIB=plan.index, BKV_BITS=8 if full_batch else 12, BKV_FILTER=1, BKV_JOINT_BOUND=1, BKV_PACKED=3)
+        knobs.update(BKV_INDEX_MIB=plan.index, BKV_BITS=plan.bits, BKV_FILTER=1, BKV_JOINT_BOUND=1, BKV_PACKED=3)
         options += ["--kv-resident", str(plan.resident)]
     if plan.mode == "ssd":
         if scratch is None or not scratch.is_dir():
@@ -100,7 +117,8 @@ def main():
     if args.budget_mib is not None:
         free = min(free, args.budget_mib)
     try:
-        plan = select(args.slots, free, force_ssd=args.force_ssd)
+        pair = available_pair_mib() if args.slots == 12 and not args.force_ssd else 0
+        plan = select(args.slots, free, force_ssd=args.force_ssd, pair_mib=pair)
         print(plan, flush=True)
         if args.plan_only:
             return
