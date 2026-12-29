@@ -12,9 +12,27 @@ The 12-slot profile builds on [v0.12.0 source](https://github.com/jesdga95/basal
 
 The 12-slot RAM profile uses a 12-bit filter if Linux reports at least 32,256 MiB of available RAM and NVML reports at least 15,744 MiB free on each card. It keeps 2 MiB of FP32 index rows on each GPU per slot and attention layer. The host holds the remainder, sharing verified identical rows between ranks. The planner allows an extra 280 MiB of host memory. If either budget is smaller or the GPU pair cannot be identified, the RAM profile retains the 8-bit filter with 4 MiB of FP32 rows. The 12-slot SSD profile also uses that layout to support asynchronous selection. Only the index changes precision. All profiles keep NVFP4 KV and verify the selected rows in FP32.
 
-In SSD mode the learned eviction policy manages a shared pool across ten attention layers. The [asynchronous selector](https://github.com/jesdga95/basalt/pull/4981) runs two layers ahead and reuses the 8-bit index. It can request at most two cold, committed 1 KiB pages per slot, rank and layer for a verification window. Low precision pauses speculation until a rewind or a new 1,024-token region. The exact selection consumes matching pages and resolves all remaining misses. The GPU submits bounded work to Linux io_uring through inherited anonymous files.
+SSD mode shares one GPU pool across ten sparse attention layers. With 7,440 MiB of prefix memory per GPU, the profile uses shared LRU and demand reads. With 5,280 to 7,200 MiB it uses learned eviction and demand reads. Smaller prefixes retain learned eviction and the [asynchronous selector](https://github.com/jesdga95/basalt/pull/4981). When enabled, it reuses the 8-bit index two model layers ahead and requests at most two cold, committed 1 KiB pages per slot, rank and layer in each verification window. Low precision pauses prefetch until a rewind or a new 1,024-token region. The exact selection consumes matching pages and resolves all remaining misses. The GPU submits bounded work to Linux io_uring through inherited anonymous files.
 
 The [v0.12.0 reference](reference-v012.json) covers the same 12 distinct synthetic prompts. The unmodified engine ran six pairs with fully GPU-resident KV. The experiment ran all 12 together. Each prompt contains 261,880 tokens followed by 256 greedy tokens, leaving eight positions. The reference checks token IDs under these settings. Pairwise timings cannot measure 12-way performance.
+
+### 12 simultaneous streams
+
+Both RTX 5070 Ti cards had a 300 W power limit. All runs kept upstream CUDA VMM, dual-GPU NVFP4, 12 slots and 10,240 expert shards per GPU. In RAM mode, the FP32 prefix per slot and layer changed from 4 MiB for the 8-bit filter to 2 MiB for the 12-bit filter. Routing lets the network choose direct reads from pinned RAM. In SSD mode, learned eviction uses trained reuse scores to reorder victims and prefetch issues asynchronous reads two layers ahead.
+
+| Policy | Prefill tok/s | Max TTFT (s) | Joint tok/s | Through finish tok/s | KV read MiB | KV write MiB | Matching IDs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| RAM · 8-bit routing | 12,207.2 | 257.84 | 670.4 | 493.4 | 0.00 | 0.00 | 3,072 / 3,072 |
+| RAM · 8-bit copy all | 12,296.3 | 255.99 | 672.0 | 493.4 | 0.00 | 0.00 | 3,072 / 3,072 |
+| RAM · 12-bit routing | 12,449.4 | 252.83 | 710.7 | 511.9 | 0.00 | 0.00 | 3,072 / 3,072 |
+| RAM · 12-bit automatic repeat | 12,382.0 | 254.21 | 700.4 | 506.0 | 0.00 | 0.00 | 3,072 / 3,072 |
+| SSD · shared LRU | 13,463.1 | 238.54 | 676.1 | 589.5 | 47.73 | 479.30 | 3,072 / 3,072 |
+| SSD · shared LRU + prefetch | 13,111.5 | 244.56 | 563.2 | 503.8 | 48.93 | 479.30 | 3,072 / 3,072 |
+| SSD · learned eviction | 13,135.7 | 243.46 | 661.9 | 576.6 | 44.27 | 479.30 | 3,072 / 3,072 |
+| SSD · learned eviction + prefetch | 13,141.1 | 244.04 | 569.1 | 510.5 | 45.44 | 479.30 | 3,072 / 3,072 |
+| SSD · shorter prefix, learned eviction | 13,136.8 | 242.95 | 647.8 | 586.0 | 257.00 | 4,799.30 | 3,072 / 3,072 |
+
+Joint decode starts at the last stream’s first token and stops at the first stream’s last token. Through finish extends the interval until the batch ends. Both rates are aggregate. Timings exclude model load and disk columns count only KV pages. The first four SSD rows used the same executable and a 7,440 MiB prefix per GPU. The last row capped the planning budget at 30,848 MiB, giving each GPU a 5,280 MiB prefix. It used a real SN8100 without inducing system-wide memory pressure. Prefixes below 5,280 MiB retain the previous policy and lack a full-length comparison in this round. Each combination had a single measurement. Clocks and background activity can affect short windows. This comparison covers policies within the experimental branch and did not use ABBA.
 
 ## Historical measurements on v0.11.0
 

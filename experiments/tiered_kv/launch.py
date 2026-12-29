@@ -81,7 +81,14 @@ def configuration(plan, slots, scratch):
         if plan.mode == "ram":
             knobs.update(BKV_DIRECT_CUT=112, BKV_DIRECT_AUDIT=1)
         else:
-            knobs.update(BKV_MAIN_NEURAL=1, BKV_PF_LIMIT=2, BKV_HOST_GROW=1)
+            knobs.update(BKV_HOST_GROW=1)
+            # Each step backs another 8192 positions in all slots. With just
+            # one step on disk, shared LRU already handles most hot pages.
+            steps = plan.host_mib // (20 * slots)
+            if steps < 31:
+                knobs.update(BKV_MAIN_NEURAL=1)
+            if steps < 22:
+                knobs.update(BKV_PF_LIMIT=2)
     if plan.mode != "gpu":
         knobs.update(BKV_INDEX_MIB=plan.index, BKV_BITS=plan.bits, BKV_FILTER=1, BKV_JOINT_BOUND=1, BKV_PACKED=3)
         options += ["--kv-resident", str(plan.resident)]

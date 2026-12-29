@@ -49,7 +49,7 @@ class ProfileTests(unittest.TestCase):
             else:
                 self.assertEqual(env["BKV_HOST_MIB"], "5280")
                 self.assertEqual(env["BKV_MAIN_NEURAL"], "1")
-                self.assertEqual(env["BKV_PF_LIMIT"], "2")
+                self.assertNotIn("BKV_PF_LIMIT", env)
                 self.assertEqual(env["BKV_HOST_GROW"], "1")
                 self.assertIn("--kv-disk", opts)
 
@@ -86,6 +86,19 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual((plan.bits, plan.index), (8, 4))
             _, knobs = configuration(plan, 12, ROOT)
             self.assertEqual(knobs["BKV_BITS"], "8")
+
+    def test_disk_policy_boundaries(self):
+        for free, steps, learned, prefetch in [(20768, 1, True, True), (30847, 21, True, True),
+                                               (30848, 22, True, False), (35167, 30, True, False),
+                                               (35168, 31, False, False), (48000, 31, False, False)]:
+            with self.subTest(free=free):
+                plan = select(12, free, pair_mib=16000, force_ssd=True)
+                self.assertEqual(plan.host_mib, steps * 240)
+                opts, env = configuration(plan, 12, ROOT)
+                self.assertEqual(env["BKV_HOST_GROW"], "1")
+                self.assertIn("--kv-disk", opts)
+                self.assertEqual(env.get("BKV_MAIN_NEURAL"), "1" if learned else None)
+                self.assertEqual(env.get("BKV_PF_LIMIT"), "2" if prefetch else None)
 
     def test_disk_exercise(self):
         self.assertEqual(select(12, 48000, force_ssd=True).host_mib, 7440)
