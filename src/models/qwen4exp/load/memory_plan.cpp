@@ -1,3 +1,4 @@
+#include "../decode/ram_index.hpp"
 // src/models/qwen4exp/load/memory_plan.cpp - the dry run of a qwen4exp start (memory_plan.hpp): what the start places on
 // the main card before it sizes the expert cache, the cache from what is left, the elastic KV's tail, the peers' experts as
 // the start deals them, or each card's layers and cache at the start's layer split, and the host's share, all from the
@@ -683,7 +684,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.host.pinned += (uint64_t) (o.serve ? sessions : 1) * core::session_host_bytes(g, want);
         // The kv-disk tier's shared backing store is one allocation per start when streaming is active
         // (matching session_init's slots < pages check): add its pinned, pageable, and VRAM bytes once.
-        if (!o.kv_disk.empty() && (ask.kv == "int8" || ask.kv == "fp16") && o.kv_resident > 0 && g.n_qsa_layers() > 0) {
+        if (!o.kv_disk.empty() && (ask.kv == "nvfp4" || ask.kv == "int8" || ask.kv == "fp16") && o.kv_resident > 0 && g.n_qsa_layers() > 0) {
             const basalt::kernels::QsaShapes sh = basalt::core::qsa_shapes(g);
             const int64_t pages = (want + sh.page_size - 1) / sh.page_size;
             const int64_t slots =
@@ -694,6 +695,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                 const basalt::kernels::KvDiskBytes b = basalt::kernels::kv_disk_bytes(
                     sh, n_qsa, pages,
                     basalt::kernels::kv_disk_staging_blocks(sh, basalt::core::qsa_kv_window_rows()),
+                    ask.kv == "nvfp4" ? basalt::kernels::kKvQ4 :
                     ask.kv == "fp16" ? basalt::kernels::kKvF16 : basalt::kernels::kKvInt8);
                 p.host.pinned += b.pinned;
                 p.host.pageable += b.pageable;

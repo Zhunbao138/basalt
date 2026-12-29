@@ -141,7 +141,7 @@ Result Session::restore_cells(const std::vector<basalt::core::ConversationKv>& k
     return e_.slot_restore_cells(b_, kv, positions);
 }
 
-bool Session::copies_cells() const { return e_.o.batch > 1 && (!e_.draft_cells() || e_.batch_spec); }
+bool Session::copies_cells() const { return e_.o.kv_disk.empty() && e_.o.batch > 1 && (!e_.draft_cells() || e_.batch_spec); }
 
 bool Session::can_copy_cells_from(const basalt::model::ModelSession& from, int64_t positions) const {
     const auto* f = dynamic_cast<const Session*>(&from);
@@ -153,6 +153,8 @@ Result Session::copy_cells_from(basalt::model::ModelSession& from, int64_t posit
     clear_drawn();
     const Session* f = dynamic_cast<const Session*>(&from);
     if (f == nullptr || &f->e_ != &e_) return {Status::Error, "cells copy only from another slot of this engine"};
+    if (!e_.o.kv_disk.empty())
+        return {Status::Error, "disk checkpoints cannot move between slots"};
     return e_.slot_copy_cells(f->b_, b_, positions);
 }
 

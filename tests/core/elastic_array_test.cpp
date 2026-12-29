@@ -353,6 +353,32 @@ int main() {
         e.trim(0);
         check(e.reclaimable(0) == 0, "empty array has 0 reclaimable");
     }
+    if (const uint64_t h = basalt::core::vmm::host_granularity()) {
+        // Two layers use neighboring stable addresses. Releasing one prefix
+        // must leave its neighbor intact, and regrowth must clear old bytes.
+        uint8_t* va = basalt::core::vmm::reserve(4 * h, h);
+        check(va != nullptr, "reserve pinned host range");
+        if (va) {
+            {
+                ElasticArray first, second, invalid;
+                check(!invalid.open_at(va + 1, h, err, 1, true), "reject misaligned host plane");
+                const bool opened = first.open_at(va, 2 * h, err, 1, true) &&
+                                    second.open_at(va + 2 * h, 2 * h, err, 1, true);
+                check(opened && first.host_vmm() && second.host_vmm(), "two borrowed host planes");
+                const bool mapped = opened && first.ensure(1, 0, err) && second.ensure(1, 0, err);
+                check(mapped && first.backed() == h && second.backed() == h, "map one host granule per plane");
+                if (mapped) {
+                    va[0] = 37;
+                    va[2 * h] = 91;
+                    check(first.ensure(h + 1, 0, err) && first.data() == va && va[0] == 37, "stable host grow");
+                    first.trim(0);
+                    check(first.backed() == 0 && second.data()[0] == 91, "trim only the retired layer");
+                    check(first.ensure(1, 0, err) && va[0] == 0 && va[2 * h] == 91, "clean host regrow");
+                }
+            }
+            check(basalt::core::vmm::release_range(va, 4 * h), "caller still owns the host address range");
+        }
+    }
     check(cudaGetLastError() == cudaSuccess, "no sticky error");
     std::printf(fails == 0 ? "elastic_array_test: ok\n" : "elastic_array_test: %d failures\n", fails);
     return fails == 0 ? 0 : 1;

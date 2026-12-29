@@ -159,7 +159,9 @@ void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int mode, const int3
     a.rot = rotate_out;
     const dim3 grid((unsigned) a.n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
     if ((mode == 1 || mode == 6) && G == 8) {
-        if (mode == 6) verify_attn_launch<true, true>(a, (int) n_q, st, nullptr);
+        if (mode == 6 && ram_admission::geometry(s) && ram_admission::cut())
+            verify_attn_launch<true,true,true>(a,(int)n_q,st,nullptr);
+        else if (mode == 6) verify_attn_launch<true, true>(a, (int) n_q, st, nullptr);
         else verify_attn_launch<true>(a, (int) n_q, st, nullptr);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) {

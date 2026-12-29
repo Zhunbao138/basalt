@@ -87,6 +87,9 @@ inline int64_t kv_stream_window_blocks(const QsaShapes& s, int64_t rows) {
 /// Pass err to return a launch failure to the caller. Other callers treat a launch error as fatal.
 bool kv_stream_reset(const KvStreamMap& m, void* stream, std::string* err = nullptr);
 
+/// A rewind of the NVFP4 disk stream does not modify earlier, complete blocks.
+bool kv_disk_rewind(const KvStreamMap& m, int64_t first, void* stream, std::string& err);
+
 /// Make every block named by the selections of `n_q` queries resident (ids [n_q][cap], width from
 /// steps[q * kStepCount + kStepWidth]). Capturable. `n_slots` must hold the distinct blocks of one call
 /// (n_q x (cap / page_size + 2)); a call that cannot sets ctl[3] (see `kv_stream_counters`).

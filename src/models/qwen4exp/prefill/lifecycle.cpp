@@ -1,3 +1,4 @@
+namespace basalt::kernels { void miss_retire(const void*); }
 #include "basalt/core/device.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "state.hpp"
@@ -63,6 +64,7 @@ void Prefill::release() {
     if (impl_->cpu_s) { cudaStreamDestroy(impl_->cpu_s); impl_->cpu_s = nullptr; }
     if (impl_->ahead_ev) { cudaEventDestroy(impl_->ahead_ev); impl_->ahead_ev = nullptr; }
     if (impl_->guess_host) { cudaFreeHost(impl_->guess_host); impl_->guess_host = impl_->guess_host_dev = nullptr; }
+    if(impl_->tp_sync)basalt::kernels::miss_retire(impl_.get());
     for (void* p : impl_->owned) cudaFree(p);
     impl_->owned.clear();
     impl_->tok_dev = nullptr;

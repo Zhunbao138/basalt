@@ -26,7 +26,8 @@ public:
     bool open(uint64_t bytes, std::string& err, uint32_t step_granules = 4, bool shareable = false, bool host_vmm = false);
     /// The array on `bytes` of a range another array reserved, from `base` (whole granules from a granule; needs virtual
     /// memory management): this array backs and gives back its bytes there and never releases the range, which outlives it.
-    bool open_at(uint8_t* base, uint64_t bytes, std::string& err, uint32_t step_granules = 4);
+    /// With host_vmm, require host NUMA granules. Never fall back to VRAM for a borrowed host address.
+    bool open_at(uint8_t* base, uint64_t bytes, std::string& err, uint32_t step_granules = 4, bool host_vmm = false);
     /// Backs at least the first `bytes` bytes (rounded up to the allocation granularity; the new bytes are zeroed, on
     /// `stream`, which this waits for: null is the legacy stream, whose work queues behind whatever else runs on the card).
     /// False with `err` when the device has no memory for them with `keep_free` left; what was backed stays.

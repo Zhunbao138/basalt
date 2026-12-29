@@ -156,6 +156,16 @@ bool qsa_block_scores_tc(const float* pooled, int64_t pooled_stride, const float
     return true;
 }
 
+void qsa_pack_bf16(const float* pooled, int rows, uint16_t* packed, uint16_t* prefix,
+                   int kept, int retain, void* stream, int stride, int first) {
+    if (rows <= 0) return;
+    constexpr int vectors = IDX_DIM / 8;
+    const int grid = std::min(512, (rows * vectors + 255) / 256);
+    pack_bf16_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<const float4*>(pooled), reinterpret_cast<uint4*>(packed), reinterpret_cast<uint4*>(prefix),
+        rows * vectors, kept * vectors, retain * vectors, stride / 4, first * vectors);
+}
+
 bool qsa_block_scores_bf16_ready(const QsaShapes& s) {
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || !tc_device_ok()) return false;
     static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device
@@ -163,7 +173,8 @@ bool qsa_block_scores_bf16_ready(const QsaShapes& s) {
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(block_scores_bf16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, BF_SMEM) != cudaSuccess) {
+        if (cudaFuncSetAttribute(block_scores_bf16_kernel<float>, cudaFuncAttributeMaxDynamicSharedMemorySize, BF_SMEM) != cudaSuccess ||
+            cudaFuncSetAttribute(block_scores_bf16_kernel<uint16_t>, cudaFuncAttributeMaxDynamicSharedMemorySize, BF_SMEM) != cudaSuccess) {
             cudaGetLastError();
             return false;
         }
@@ -173,22 +184,12 @@ bool qsa_block_scores_bf16_ready(const QsaShapes& s) {
 }
 
 bool qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
-                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
+                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
+                           const uint16_t* packed) {
     if (nq <= 0) return true;
-    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 * BF_QT) return false;
-    if (!tc_device_ok()) return false;
-    static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device
+    if (nq > 65535 * BF_QT || !qsa_block_scores_bf16_ready(s)) return false;
     int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev < 0 || dev >= 64) return false;
-    if (!attr[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(block_scores_bf16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, BF_SMEM) !=
-            cudaSuccess) {
-            cudaGetLastError();
-            return false;
-        }
-        attr[dev].store(true, std::memory_order_release);
-    }
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     int sms = 0;
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
@@ -197,8 +198,14 @@ bool qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const flo
     int64_t stripes = (4 * (int64_t) sms + tiles - 1) / tiles;
     if (stripes > stages / 8) stripes = stages / 8;   // at least eight stages a CTA: its queries' fragments amortized
     if (stripes < 1) stripes = 1;
-    block_scores_bf16_kernel<<<dim3((unsigned) stripes, (unsigned) tiles), 256, BF_SMEM, (cudaStream_t) stream>>>(
-        pooled, pooled_stride, q_idx, steps, nq, max_blocks, reach, scores);
+    const dim3 grid((unsigned) stripes, (unsigned) tiles);
+    if (packed) {
+        block_scores_bf16_kernel<uint16_t><<<grid, 256, BF_SMEM, (cudaStream_t) stream>>>(
+            packed, IDX_DIM, q_idx, steps, nq, max_blocks, reach, scores);
+    } else {
+        block_scores_bf16_kernel<float><<<grid, 256, BF_SMEM, (cudaStream_t) stream>>>(
+            pooled, pooled_stride, q_idx, steps, nq, max_blocks, reach, scores);
+    }
     block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {

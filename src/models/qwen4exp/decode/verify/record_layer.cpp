@@ -1,4 +1,6 @@
 #include "common.hpp"
+#include "../../kernels/tp_predict.hpp"
+#include <cstdlib>
 #include "record.hpp"
 #include "expert_plan.hpp"
 #include "basalt/kernels/wait_abort.hpp"
@@ -371,13 +373,21 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // beside MoE(L-2) using layer L's frozen hc_attn + indexer.q_proj + INT8 Tensor Core scan over flushed blocks,
     // joining before GDN(L-1) so NVMe reads overlap across the full GDN(L-1) + MoE(L-1) + QSA(L) prelude window.
     // Layer L still performs exact FP32 selection and CLOCK resolution, so outputs stay bit-for-bit identical.
-    if (!v_.batch_rec_ && !v_.prof_on_ && dec_hc && ss.kv_disk != nullptr && n >= 2 && n <= kKvDiskPfMaxRows &&
+    static const int budget=[] {
+        const auto* e=std::getenv("BKV_PF_LIMIT");
+        return e ? std::clamp(std::atoi(e),0,8) : 0;
+    }();
+    const bool tp_predict=budget && v_.batch_rec_ && v_.batch_stream_ && v_.slots_.size()==12 &&
+        !is_qsa_layer(g,l) && l+2<v_.le_ && is_qsa_layer(g,l+2) &&
+        v_.slots_[0]->qsa_states[qsa_idx[(size_t) (l+2)]].kv_disk;
+    if ((tp_predict || (!v_.batch_rec_ && ss.kv_disk && !ss.qsa_states[ss.qsa_primary()].kv_fp4 && n >= 2 && n <= kKvDiskPfMaxRows)) &&
+        !v_.prof_on_ && dec_hc &&
         s.idx_dim == 128 && s.idx_n_head == 4 && v_.qs_[2] != nullptr && v_.head_mixed_ != nullptr &&
         v_.scores_ != nullptr && !is_qsa_layer(g, l) && l + 2 < v_.le_ && is_qsa_layer(g, l + 2) && !steered(l) &&
         !steered(l + 1)) {
         const int64_t nl = l + 2;
         const int64_t nqi = qsa_idx[(size_t) nl];
-        const QsaState& nst = ss.qsa_states[nqi];
+        const QsaState& nst = tp_predict ? v_.slots_[0]->qsa_states[nqi] : ss.qsa_states[nqi];
         if (nst.kv_mode == 1 && nst.kv_disk != nullptr && nst.kv_disk_layer >= 0 && nst.page_table != nullptr &&
             nst.idx_pooled != nullptr && nst.map.n_blocks > nst.map.n_slots &&
             nst.kv_disk->max_blocks() <= v_.max_blocks_) {
@@ -426,7 +436,19 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 }
                 {
                     PdlScope ppf2(false);
-                    kv_disk_prefetch_select(nst.page_table, v_.qidx_, v_.step_, n, s,
+                    if (tp_predict) {
+                        IndexHints hints{};
+                        KvStreamMap maps[12]{};
+                        KvDiskDev disks[12]{};
+                        for(int j=0;j<12;++j) {
+                            const auto& t=v_.slots_[j]->qsa_states[nqi];
+                            hints.slot[j]=index_hint(t.disk_index);
+                            maps[j]=t.map;
+                            disks[j]=t.kv_disk->dev_for_layer(t.kv_disk_layer);
+                        }
+                        QsaSegTable seg{v_.d_qslots_[(size_t)nqi],v_.d_qrows_,v_.d_qsegs_,n,n};
+                        tp_read_early(maps,disks,hints,12,(int)nqi,seg,v_.qidx_,v_.step_,budget,pfs);
+                    } else kv_disk_prefetch_select(nst.page_table, v_.qidx_, v_.step_, n, s,
                                             nst.kv_disk->prefetch_dev(nst.kv_disk_layer),
                                             reinterpret_cast<uint8_t*>(v_.scores_), pfs);
                     cudaEventRecord(v_.qev_[3], pfs);

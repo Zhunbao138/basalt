@@ -1,0 +1,61 @@
+{
+  "revision": "f3f0a0d9d9c66c4a6e4624ee295224ef11b15c42",
+  "binary_sha256": "64d60ed0b8200b5d4c82fd233ca53ece840c487450d169910892a5cdfc3ef2cf",
+  "max_context": 262144,
+  "prefill": 2048,
+  "verify_rows": 8,
+  "reference_slots": 2,
+  "input_tokens": 261880,
+  "output_tokens": 256,
+  "sampling": "temperature=0 logit_bias=248044:-100,248046:-100",
+  "streams": [
+    {
+      "input": "3d3b6884d19e27cee339e9b2f82e4615e11bfbe7b6e33df64a86e3853e04e81c",
+      "output": "6aab0da29dfb17feef2f28ca2091f8cf8a413093033394b07097f0fa82748158"
+    },
+    {
+      "input": "107b77a2165e9f976429c63116b3648ec9e79425c157e14b9203a92700ed6ef2",
+      "output": "748a5e08fbeecf8a0d8df0eabf76f81ed7e84de037e23c5bbb73b7b8c29109f2"
+    },
+    {
+      "input": "2b9ea92a837a25421901408ed7d96588c1f28eb63d16bdaea6d9478eb4dc723b",
+      "output": "dd6851581747062346b96ad3821d23a2cade8c28ec47abb4e4b9060b03183897"
+    },
+    {
+      "input": "cbe2b1bfc4bfe7b1040d7d7c12d4fc1836b0bf832487a3babaf2329e679754b8",
+      "output": "76a947023629fdd575dccfea8e36a2eca2b0da71dda9859035544ad382fe78ec"
+    },
+    {
+      "input": "db71fa1ed9e5b013e2874d799efe843552aa419c3a7a9fae38f4afd0c20dc112",
+      "output": "a316a450a82a3bc1911fb115424fd53862ba0cd26871c2461e1a5572da35a3b1"
+    },
+    {
+      "input": "79353a98d6b0f09f6ba1b0ea5627b0377b033acb22a15cdfb2a689d5c6a121f7",
+      "output": "3518f724c7a206cddf1e1077f4f48db301af7861df05374bbd325d39818befd9"
+    },
+    {
+      "input": "00f7f204972bcdc374138d9c9243cfbfdbffeefb13f9ecbc711c0e5a19f501df",
+      "output": "23fce9269ce88ef8d516aaf1b6377efc968e10fee75304d637c4dab389d4cd28"
+    },
+    {
+      "input": "066cb638e0a0331d710a308c227b8bc8e497279425d65ef8bee6d931bbefd398",
+      "output": "e9cae998e7ab78d1965018cd2662200ef2c062a6b34fd585da78fea71f4b9afe"
+    },
+    {
+      "input": "348837d27f8a7ce6ff939f792182900e6f453c4e7c1277c4dee45e7ee363b0a6",
+      "output": "932e655b697adf3e5bf1d7df59676f91c590ea7f76495a1da98a61bbd315ec69"
+    },
+    {
+      "input": "ceb19594ba1561c2c863bd5f0e847ab595ab5173234776370f63c19384569010",
+      "output": "722115d8c98c81d13384ed3ebe007ef732c2a139c863141e6c5dd39aac872c70"
+    },
+    {
+      "input": "b638167491aef2cf74531c25e24b1352fddfc64614adfe5f0065c19f1a323fd7",
+      "output": "981661c67830d3b93623e8102671cf59365b3f6e181355a899575a11d963c773"
+    },
+    {
+      "input": "eb618ac989c0cf01fd61d688f10f34af0071a5a76d03f72653d667c995636bb4",
+      "output": "2848cd987629502f20d6f1b56f47cc56cfd8b036317f485bbb52fb44cb98b350"
+    }
+  ]
+}

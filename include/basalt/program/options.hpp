@@ -186,6 +186,9 @@ struct CommonOptions {
     /// again).  One is the GDN recurrence of the 36 layers, the QSA indexer tails and the PLE history (~118 MB of host
     /// RAM); the KV cache itself is positional and stays where it is.
     int prompt_cache = model::flag_default::prompt_cache;
+    /// The TP2 SSD backend cannot migrate a checkpoint. Reuse the end of
+    /// a prompt or a complete native TP chunk in the same slot only.
+    bool slot_local_grid = false;
     /// --serve: also checkpoint a long prompt part at multiples of N tokens, its deepest ones (0 = turn boundaries only)
     int64_t prompt_cache_every = model::flag_default::prompt_cache_every;
     /// --serve: keep an earlier boundary for edits near the end of a long text read.

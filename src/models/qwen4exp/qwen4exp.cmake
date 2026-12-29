@@ -1,6 +1,34 @@
 # Qwen4 (Qwen3.8 Flash-Next and Qwen4-35B-A3B) targets. Per-file flags (--use_fast_math) are set in the cmake/ modules by source path.
 
 # The model's CUDA kernels: GDN, gated residual, QSA, heads, router, shared expert, verify, KV.
+set(MFLASHKV_ROOT "" CACHE PATH "Path to MiniMax-AI/MFlashKV checkout with CUDA PureLRU")
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT EXISTS "${MFLASHKV_ROOT}/lru/cuda/lru.cu")
+  message(FATAL_ERROR "Experimental TP2 disk adapter needs Linux and -DMFLASHKV_ROOT=/path/to/MFlashKV")
+endif()
+# Keep the upstream checkout immutable. Use the same PureLRU implementation
+# for one grid and for independent clusters, with different barrier scopes.
+set(lru_source "${MFLASHKV_ROOT}/lru/cuda")
+set(lru_build "${CMAKE_CURRENT_BINARY_DIR}/qwen4_lru")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  "${lru_source}/lru.cuh" "${lru_source}/lru.cu")
+file(SHA256 "${lru_source}/lru.cuh" lru_header_sha)
+file(SHA256 "${lru_source}/lru.cu" lru_source_sha)
+if(NOT lru_header_sha STREQUAL "20ae9be8d813893c76cd2eb6cb39b39d872f1da40c08c7068ea8b8c408e4da39" OR
+   NOT lru_source_sha STREQUAL "b0deb8441589861bebf4608b66fc4f4d633129e0cfb9f629a29dc8408824f4f1")
+  message(FATAL_ERROR "The clustered PureLRU adapter needs MiniMax MFlashKV dd5f95365746e640d414a53e303b31dc27c28cdf")
+endif()
+file(READ "${lru_source}/lru.cuh" lru_header)
+string(REPLACE "template <int kItemsPerThread>" "template <int kItemsPerThread, bool clustered = false>"
+  lru_header "${lru_header}")
+string(REPLACE "const auto grid = cg::this_grid();"
+  "const auto grid = [] { if constexpr (clustered) return cg::this_cluster(); else return cg::this_grid(); }();"
+  lru_header "${lru_header}")
+file(CONFIGURE OUTPUT "${lru_build}/lru.cuh" CONTENT "@lru_header@" @ONLY)
+file(READ "${lru_source}/lru.cu" lru_impl)
+string(APPEND lru_impl "\n#include \"${CMAKE_CURRENT_LIST_DIR}/kernels/cluster_lru.inc\"\n")
+file(CONFIGURE OUTPUT "${lru_build}/lru.cu" CONTENT "@lru_impl@" @ONLY)
+configure_file("${MFLASHKV_ROOT}/LICENSE" "${lru_build}/LICENSE" COPYONLY)
+
 add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/ngram.cpp
   src/models/qwen4exp/kernels/dec_moe.cu
@@ -29,6 +57,8 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/kv_k8v5.cu
   src/models/qwen4exp/kernels/kv_stream.cu
   src/models/qwen4exp/kernels/kv_stream_warm_seed.cu
+  src/models/qwen4exp/kernels/gpu_ring.cu
+  "${lru_build}/lru.cu"
   src/models/qwen4exp/kernels/kv_disk.cpp
   src/models/qwen4exp/kernels/kv_disk_prefetch.cpp
   src/models/qwen4exp/kernels/kv_disk_prefetch.cu
@@ -191,3 +221,5 @@ add_library(model_qwen4exp_prefill STATIC src/models/qwen4exp/prefill/gemm.cu sr
   src/models/qwen4exp/prefill/handoff.cpp)
 target_include_directories(model_qwen4exp_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
 target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_engine prefill_mxfp8 cublas_library ${_gpu_runtime_target})
+
+target_include_directories(model_qwen4exp_kernels PRIVATE "${MFLASHKV_ROOT}/include")

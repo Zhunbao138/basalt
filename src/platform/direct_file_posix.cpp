@@ -1,3 +1,6 @@
+#include "basalt/platform/protected_window.hpp"
+thread_local int kv_cap_rank=-1;
+thread_local int v2_scratch_fd=-1;
 // src/platform/direct_file_posix.cpp - POSIX/io_uring backend for DirectFile.
 #if !defined(_WIN32)
 #include "basalt/platform/direct_file.hpp"
@@ -41,7 +44,6 @@ namespace basalt::platform {
 using direct_file_detail::Pending;
 using direct_file_detail::update_size;
 using direct_file_detail::valid_aligned_io;
-using direct_file_detail::valid_request;
 using direct_file_detail::valid_workers;
 // ------------------------------------------------------------------------------------------------ POSIX
 // Linux submits reads through io_uring in batches, a deep queue over several rings; other POSIX hosts and restricted
@@ -50,6 +52,15 @@ struct DirectFile::Impl {
     int fd = -1;
     bool no_buffering = false;
     bool writable = false;
+    // Only validated anonymous NVFP4 files accept aligned 1 KiB pages.
+    // Other DirectFile clients retain their original alignment contract.
+    bool kv_half_page = false;
+    bool bounded = false;
+    bool accepts(uint64_t offset, const void* buffer, uint64_t length) const {
+        if (bounded && !kvwin::fits(offset,length)) return false;
+        if (!kv_half_page) return valid_aligned_io(offset, buffer, length);
+        return length && (offset | length | reinterpret_cast<uintptr_t>(buffer)) % 1024 == 0;
+    }
     std::atomic<uint64_t> size{0};
     std::mutex mu;
     std::condition_variable cv_work, cv_done;
@@ -546,6 +557,24 @@ bool DirectFile::create_rw_body(const std::string& path, std::string& err, int w
     close();
     if (!valid_workers(workers, err)) return false;
     impl_->no_buffering = true;
+    if (kv_cap_rank >= 0 && exclusive && path.substr(path.find_last_of('/')+1).starts_with("kv_disk_")) {
+        v2_scratch_fd=-1;
+        int rank=kv_cap_rank;
+        kv_cap_rank=-1;
+        int cap=kvwin::inherited(rank);
+        if(!kvwin::validate(cap,rank,err)) return false;
+        impl_->fd=::fcntl(cap,F_DUPFD_CLOEXEC,3);
+        if(impl_->fd<0){err="cannot duplicate KV window";return false;}
+        impl_->bounded=impl_->writable=impl_->kv_half_page=true;
+        if(!finish_open(path,err,workers==0 ? 64 : workers))return false;
+        v2_scratch_fd=impl_->fd;
+        std::fprintf(stderr,"KV_WINDOW rank=%d endpoint=%s bytes=%llu direct=1\n",rank,
+          std::getenv("KV_ENDPOINT"),(unsigned long long)kvwin::capacity());
+        return true;
+    }
+    if(kv_cap_rank!=-1){
+        kv_cap_rank=-1;err="invalid KV scratch descriptor request";return false;
+    }
     const int flags = O_RDWR | O_CREAT | (exclusive ? O_EXCL : O_TRUNC) | O_CLOEXEC | O_DIRECT;
     impl_->fd = ::open(path.c_str(), flags, 0600);
     if (impl_->fd < 0 && errno == EINVAL) {
@@ -565,6 +594,7 @@ bool DirectFile::create_rw_body(const std::string& path, std::string& err, int w
         err = "DirectFile: cannot unlink " + path + " (" + os_error_text((uint32_t) e) + ")";
         return false;
     }
+    v2_scratch_fd = -1;
     impl_->writable = true;
     return finish_open(path, err, workers == 0 ? 64 : workers);
 }
@@ -572,7 +602,7 @@ bool DirectFile::create_rw_body(const std::string& path, std::string& err, int w
 bool DirectFile::finish_open(const std::string& path, std::string& err, int workers) {
     struct stat st;
     if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
-    impl_->size.store((uint64_t) st.st_size, std::memory_order_release);
+    impl_->size.store(impl_->bounded?kvwin::capacity():(uint64_t) st.st_size, std::memory_order_release);
 #if defined(BASALT_HAS_IO_URING)
     if (impl_->uring.init(512)) return true;
 #endif
@@ -598,6 +628,8 @@ void DirectFile::close() {
     impl_->fd = -1;
     impl_->no_buffering = false;
     impl_->writable = false;
+    impl_->kv_half_page = false;
+    impl_->bounded = false;
     impl_->size.store(0, std::memory_order_release);
     impl_->done.clear();
     impl_->queue.clear();
@@ -618,7 +650,11 @@ size_t DirectFile::submit_batch(const ReadRequest* reqs, size_t count, std::stri
     if (!is_open()) { err = "DirectFile: not open"; return 0; }
     if (reqs == nullptr) { err = "DirectFile: unaligned request"; return 0; }
     size_t accepted = 0;
-    while (accepted < count && valid_request(reqs[accepted])) ++accepted;
+    while (accepted < count) {
+        const auto& r = reqs[accepted];
+        if (!impl_->accepts(r.offset, r.buffer, r.length)) break;
+        ++accepted;
+    }
     if (accepted < count) err = "DirectFile: unaligned request";
     if (accepted == 0) return 0;
 #if defined(BASALT_HAS_IO_URING)
@@ -651,8 +687,9 @@ size_t DirectFile::submit_batch(const ReadRequest* reqs, size_t count, std::stri
 bool DirectFile::write_all(uint64_t offset, const void* buffer, uint64_t length, std::string& err) {
     if (!is_open()) { err = "DirectFile: not open"; return false; }
     if (!impl_->writable) { err = "DirectFile: not writable"; return false; }
-    if (!valid_aligned_io(offset, buffer, length)) { err = "DirectFile: unaligned request"; return false; }
+    if (!impl_->accepts(offset, buffer, length)) { err = "DirectFile: unaligned request"; return false; }
     errno = 0;
+    if (impl_->bounded) {err="bypass of protected writer";return false;}
     if (!pwrite_all(impl_->fd, buffer, length, offset)) {
         const int e = errno;
         err = e != 0 ? "DirectFile: write failed (" + os_error_text((uint32_t) e) + ")" : "DirectFile: short write";
@@ -664,7 +701,7 @@ bool DirectFile::write_all(uint64_t offset, const void* buffer, uint64_t length,
 
 bool DirectFile::read_all(uint64_t offset, void* buffer, uint64_t length, std::string& err) {
     if (!is_open()) { err = "DirectFile: not open"; return false; }
-    if (!valid_aligned_io(offset, buffer, length)) { err = "DirectFile: unaligned request"; return false; }
+    if (!impl_->accepts(offset, buffer, length)) { err = "DirectFile: unaligned request"; return false; }
     errno = 0;
     if (!pread_all(impl_->fd, buffer, length, offset)) {
         const int e = errno;
@@ -677,6 +714,7 @@ bool DirectFile::read_all(uint64_t offset, void* buffer, uint64_t length, std::s
 bool DirectFile::truncate(uint64_t bytes, std::string& err) {
     if (!is_open()) { err = "DirectFile: not open"; return false; }
     if (!impl_->writable) { err = "DirectFile: not writable"; return false; }
+    if (impl_->bounded) {err="fixed KV capacity";return false;}
     if (::ftruncate(impl_->fd, (off_t) bytes) != 0) {
         err = "DirectFile: truncate failed (" + os_error_text((uint32_t) errno) + ")";
         return false;

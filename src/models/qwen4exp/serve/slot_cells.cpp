@@ -1,3 +1,4 @@
+#include "../decode/ram_index.hpp"
 #include "admission.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
@@ -110,6 +111,8 @@ Result Engine::slot_restore_cells(int b, const std::vector<basalt::core::Convers
     const int64_t prev_cells = slot_backed_cells(b);
     if (!drop_shared_slot(b, e)) return {Status::Error, e};
     if (const Result r = slot_kv_back_floor(b, positions, prev_cells); !r.ok()) return r;
+    if (const Result r=ensure_slot_backed(b, positions); !r.ok()) return r;
+    if (tp.active && basalt::core::ram_stripes(slot_state(b))) if (const Result r=privatize_slot(b, 0); !r.ok()) return r;
     if (!cards_idle("restoring cells", e)) return {Status::Error, e};
     size_t i = 0;
     for (size_t k = 0; k <= stages.size(); ++k) {
@@ -185,7 +188,8 @@ Result Engine::slot_copy_cells(int from, int to, int64_t positions) {
         }
     }
     if (const Result r = slot_kv_back_floor(to, positions, prev_cells); !r.ok()) return r;
-    if (const Result r = privatize_slot(to, positions); !r.ok()) return r;
+    if (const Result r=ensure_slot_backed(to, positions); !r.ok()) return r;
+    if (const Result r = privatize_slot(to, tp.active && basalt::core::ram_stripes(slot_state(to)) ? 0 : positions); !r.ok()) return r;
     if (draft_cells() && !mtp.copy_store(from, to, positions, e, true)) return {Status::Error, e};
     for (size_t k = 0; k <= stages.size(); ++k) {
         const basalt::core::SessionState& s = stage_state(k, from);
@@ -246,6 +250,8 @@ Result Engine::slot_restore_cells_read(int b, const std::vector<basalt::core::Co
     const int64_t prev_cells = slot_backed_cells(b);
     if (!drop_shared_slot(b, e)) return {Status::Error, e};
     if (const Result r = slot_kv_back_floor(b, positions, prev_cells); !r.ok()) return r;
+    if (const Result r=ensure_slot_backed(b, positions); !r.ok()) return r;
+    if (tp.active && basalt::core::ram_stripes(slot_state(b))) if (const Result r=privatize_slot(b, 0); !r.ok()) return r;
     if (cudaDeviceSynchronize() != cudaSuccess) {
         e = std::string("restoring cells: ") + cudaGetErrorString(cudaGetLastError());
         return {Status::Error, e};

@@ -1,6 +1,8 @@
+#include "../decode/ram_index.hpp"
 // src/models/qwen4exp/serve/slots.cpp - what a slot's session asks of the engine: its state, cells, running state
 // and the facts the shared server reports.
 #include "admission.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -37,6 +39,7 @@ void Engine::make_tp_view(basalt::core::SessionState& v, int b) {
     v = tp.ss;
     v.gdn_state = t.gdn_state;
     v.qsa_states = t.qsa_states;
+    v.kv_disk = t.kv_disk;  // the watermark and staged prefix belong to these layers
     v.ple_hist = t.ple_hist;
     v.ple.hist = t.ple_hist;
     v.ple_prev[0] = t.ple_prev[0];
@@ -71,6 +74,7 @@ void Engine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
     v = stage == 0 ? ss : stages[stage - 1]->ss;
     v.gdn_state = t.gdn_state;
     v.qsa_states = t.qsa_states;
+    v.kv_disk = t.kv_disk;  // the watermark and staged prefix belong to these layers
     if (stage > 0) return;   // the PLE block runs on the stage that holds layer 1
     v.ple_hist = t.ple_hist;
     v.ple.hist = t.ple_hist;
@@ -105,6 +109,19 @@ int64_t Engine::slot_backed_cells(int b) {
 
 Result Engine::ensure_slot_backed(int b, int64_t end_pos) {
     if (std::string e; !slot_kv_usable_all(b, e)) return {Status::Error, e};
+    if (tp.active && end_pos>0) {
+        std::string map_err;
+        if (!basalt::core::tp_index_resize(slot_state(b),tp_slot_state(b),b,end_pos,false,map_err))
+            return {Status::Error,map_err};
+        const int have=basalt::core::ram_stripes(slot_state(b));
+        const int need=basalt::core::ram_stripes_for(end_pos);
+        if (have && have<need) {
+            std::string err;
+            if (!cards_idle("extending host KV",err) ||
+                !basalt::core::ram_resize(slot_state(b),tp_slot_state(b),tp.dev,b,need,err))
+                return {Status::Error,err};
+        }
+    }
     if (kv_floor <= 0 || end_pos <= 0) return {};
     bool short_cells = false;
     for (size_t k = 0; k <= stages.size(); ++k) {
@@ -124,6 +141,11 @@ Result Engine::ensure_slot_backed(int b, int64_t end_pos) {
 Result Engine::privatize_slot(int b, int64_t pos, bool trim_tail) {
     std::string e;
     if (!slot_kv_usable_all(b, e)) return {Status::Error, e};
+    if (tp.active && pos < basalt::core::frozen_cells(o.max_context) && basalt::core::ram_index_shared(tp_slot_state(b))) {
+        if (!cards_idle("branching from shared index", e) ||
+            !basalt::core::ram_index_split(slot_state(b), tp_slot_state(b), tp.dev, b, true, e))
+            return {Status::Error, e};
+    }
     bool needed = false;
     for (size_t k = 0; k <= stages.size(); ++k)
         if (basalt::core::session_kv_needs_privatize(stage_state(k, b), pos)) { needed = true; break; }
@@ -207,6 +229,18 @@ Result Engine::zero_slot(int b, int64_t keep_cells) {
         }
         if (!ver.fold_zero_check(b, e)) return {Status::Error, e};   // check mode: the outgoing state compared before it is erased
     }
+    if (tp.active) {
+        const int have=basalt::core::ram_stripes(slot_state(b));
+        const int need=basalt::core::ram_stripes_for(keep_cells);
+        if (have>need && (!cards_idle("retiring host KV", e) ||
+            !basalt::core::ram_resize(slot_state(b),tp_slot_state(b),tp.dev,b,need,e)))
+            return {Status::Error,e};
+    }
+    if (tp.active && basalt::core::ram_index_shared(tp_slot_state(b))) {
+        if (!cards_idle("unsharing idle TP2 index", e) ||
+            !basalt::core::ram_index_split(slot_state(b), tp_slot_state(b), tp.dev, b, false, e))
+            return {Status::Error, e};
+    }
     bool had_shared = false;
     for (size_t k = 0; k <= stages.size(); ++k)
         if (basalt::core::session_kv_has_read_only(stage_state(k, b))) { had_shared = true; break; }
@@ -240,6 +274,8 @@ Result Engine::zero_slot(int b, int64_t keep_cells) {
             return {Status::Error, e};
         }
     }
+    if (tp.active && !basalt::core::tp_index_resize(slot_state(b),tp_slot_state(b),b,keep_cells,true,e))
+        return {Status::Error,e};
     ver.fold_zeroed(b, true);
     // A subsequent solo_leave() writes solo_bound_'s PLE window back to slot_state(solo_b_); clear it here so a
     // previous conversation's last tokens do not leak into the new conversation's prefill.
@@ -294,7 +330,7 @@ Result Engine::slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_c
     if (std::string ue; !slot_kv_usable_all(b, ue)) return {Status::Error, ue};
     // a slot's first request brings its drafter ring set at admission: short of room it waits or is refused like its KV
     if (std::string re; !df_rings(b, re)) return {kv_short ? Status::Refused : Status::Error, re};
-    if (kv_floor <= 0) return {};
+    if (kv_floor <= 0) return tp.active ? ensure_slot_backed(b,positions) : Result{};
     const auto need_for = [&](const basalt::core::SessionState& u) {
         const int64_t pos_need = positions >= 0 ? cells_needed(u, positions) : 0;
         return std::min<int64_t>(std::max<int64_t>(pos_need, min_backed_cells), u.max_cells);
@@ -366,6 +402,13 @@ void Engine::slot_kv_trim(int b, int64_t positions) {
         e.clear();
         if (!ver.fold_release(b, e)) basalt::log::error("basalt serve", "slot %d's release: %s", b, e.c_str());
         e.clear();
+    }
+    if (positions <= 0 && tp.active && o.batch==12 && std::getenv("BKV_ELASTIC_INDEX")) {
+        const int stripes=basalt::core::ram_stripes(slot_state(b));
+        if (!ver.wait_commit(e) || !cards_idle("retiring TP2 KV",e) ||
+            !basalt::core::tp_index_resize(slot_state(b),tp_slot_state(b),b,0,true,e) ||
+            (stripes>1 && !basalt::core::ram_resize(slot_state(b),tp_slot_state(b),tp.dev,b,1,e)))
+            basalt::log::error("basalt serve","slot %d TP2 trim failed: %s",b,e.c_str());
     }
     if (kv_floor <= 0) return;
     // A prompt's loan is out (a read between its batched part and its window part, which parks idle conversations for
@@ -693,7 +736,56 @@ Result Engine::slot_running_restored(int b, int64_t pos, const uint8_t* head) {
             }
         }
     }
-    if (!cards_idle("running state", e) || !ver.fold_restored(b, e)) return {Status::Error, e};
+    if (!cards_idle("running state", e)) return {Status::Error, e};
+    if (o.kv_disk.empty() && tp.active) {
+        // The FP32 source may be reused after a branch. Invalidate both
+        // the exact short prompt view and the conservative packed bounds.
+        const auto forget = [&](basalt::core::SessionState& s, int dev) {
+            const basalt::core::OnDevice on(dev);
+            bool cleared = false;
+            for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+                const auto& st = s.qsa_states[s.qsa_ord0 + j];
+                if (!st.disk_index || st.kv_mode != 1) continue;
+                if (cudaMemsetAsync(st.map.ctl + 13, 0, 3 * sizeof(int32_t), nullptr) != cudaSuccess) return false;
+                cleared = true;
+            }
+            return !cleared || cudaStreamSynchronize(nullptr) == cudaSuccess;
+        };
+        if (!forget(u, 0) || !forget(tp_slot_state(b), tp.dev))
+            return {Status::Error, "failed to clear RAM index hints at a branch"};
+    }
+    if (!o.kv_disk.empty()) {
+        // On a branch even an unflushed tail could have stale LRU entries.
+        // Retire the whole suffix on both ranks, including a partial page.
+        // prepare_decode_pos first rehydrates its still-valid rows into the
+        // per-slot write ring when an earlier generation already flushed it.
+        const auto rewind = [&](basalt::core::SessionState& t, int dev) {
+            const basalt::core::OnDevice on(dev);
+            if (!t.kv_disk || pos < 0 || pos > t.max_cells || t.kv_disk->has_error()) {
+                e = "disk checkpoint slot unavailable";
+                return false;
+            }
+            bool shortened = false;
+            if (!t.kv_disk->prepare_decode_pos(pos, 4, shortened, e)) return false;
+            for (int64_t j = 0; j < t.qsa_alloc; ++j) {
+                auto& st = t.qsa_states[t.qsa_ord0 + j];
+                if (st.kv_disk != t.kv_disk || st.kv_disk_layer != j ||
+                    !basalt::kernels::kv_disk_rewind(st.map, pos / 4, nullptr, e)) {
+                    if (e.empty()) e = "disk checkpoint belongs to another layer";
+                    return false;
+                }
+            }
+            if (cudaStreamSynchronize(nullptr) != cudaSuccess) {
+                e = "disk checkpoint could not retire the superseded suffix";
+                return false;
+            }
+            return true;
+        };
+        if (!tp.active || !rewind(u, 0) || !rewind(tp_slot_state(b), tp.dev))
+            return {Status::Error, e.empty() ? "disk checkpoints need two ranks" : e};
+        basalt::log::info("basalt serve", "DISK_RESTORE slot=%d position=%lld ranks=2", b, (long long) pos);
+    }
+    if (!ver.fold_restored(b, e)) return {Status::Error, e};
     return {};
 }
 

@@ -117,7 +117,7 @@ uint64_t slot_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t lay
 /// The page-locked host memory a session's or a slot's QSA states of a layer range take (qsa_state_host_bytes each).
 uint64_t session_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo = 0, int64_t layer_hi = -1);
 uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                         const SessionState& rope_from, int64_t layer_lo = 0, int64_t layer_hi = -1);
+                         const SessionState& rope_from, int64_t layer_lo = 0, int64_t layer_hi = -1, int disk_slot = 1);
 /// A slot whose state was given back and backed again (zeroed): its streaming maps (mode 1) and PLE window as a new
 /// session's. Returns false with `err` on a CUDA synchronization error.
 bool slot_state_remap(SessionState& s, std::string& err);

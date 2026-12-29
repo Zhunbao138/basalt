@@ -1,3 +1,4 @@
+#include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "common.hpp"
 #include "expert_plan.hpp"
 #include "diagnostics.hpp"
@@ -73,6 +74,16 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
             err = "verify: slot " + std::to_string(slots[s]) + " runs past its context";
             return false;
         }
+    for (int sg = 0; sg < S; ++sg) {
+        SessionState& slot = *slots_[(size_t) slots[sg]];
+        if (!slot.kv_disk) continue;
+        const OnDevice on(device_);
+        if (slot.kv_disk->has_error()) { err = slot.kv_disk->last_error(); return false; }
+        bool rewound = false;
+        if (!slot.kv_disk->prepare_decode_pos(pos0[sg], 4, rewound, err)) return false;
+        if (rewound) for (int64_t j = 0; j < slot.qsa_alloc; ++j)
+            if (!kv_disk_rewind(slot.qsa_states[slot.qsa_ord0+j].map, pos0[sg]/4, cs_, err)) return false;
+    }
     const auto adapter_of = [&](int slot) { return g.adapters != nullptr ? slot_ad_[(size_t) slot] : -1; };
     adapted_ = adapter_of(slots[0]) >= 0;
     for (int s = 1; s < S; ++s)
@@ -461,6 +472,14 @@ bool Verifier::commit_slots_end(std::string& err) {
         const cudaError_t se = cudaStreamSynchronize(cs_);
         if (fold_ != nullptr) fold_commit_end(se == cudaSuccess);
         if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
+        // Commit only accepted full pages, never speculative rows still in the ring.
+        for (int sg = 0; sg < last_nseg_; ++sg) {
+            SessionState& slot = *slots_[(size_t) last_seg_slot_[sg]];
+            if (!slot.kv_disk) continue;
+            const int kept = commit_next_keep_.empty() ? last_seg_len_[sg] : commit_next_keep_[sg];
+            const int64_t upto = (int64_t(h_segf_[sg].pos) + kept) / 4;
+            if (!slot.kv_disk->flush_all_layers(upto, err, 64)) return false;
+        }
     }
     if (tp_peer_ != nullptr && !tp_peer_->commit_slots_end(err)) return false;
     ms_commit += ms_since(commit_t0_);

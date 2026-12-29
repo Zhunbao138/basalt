@@ -70,6 +70,24 @@ int main() {
         if (!expect_null(o, false, "valid fp16 single GPU")) ++fail;
     }
 
+    {
+        Options o = base_valid();
+        o.serve = true;
+        o.kv = "nvfp4";
+        o.gpus.mode = GpuMode::Tensor;
+        o.gpus.cards.resize(2);
+        o.kv_resident = 20480;
+        o.max_context = 262144;
+        o.spec = 8;
+        o.max_running = o.batch = 12;
+        if (!expect_null(o, false, "NVFP4 TP2 12-way")) ++fail;
+        o.kv_resident += 4;
+        if (!expect_err(o, false, "multiples of 4096", "misaligned NVFP4 window")) ++fail;
+        o.kv_resident = 20480;
+        o.gpus.cards.resize(1);
+        if (!expect_err(o, false, "TP2", "NVFP4 with one card")) ++fail;
+    }
+
     // Other KV formats rejected when --kv-disk is set.
     for (const char* kv : {"nvfp4", "k8v4", "k8v5"}) {
         Options o = base_valid();

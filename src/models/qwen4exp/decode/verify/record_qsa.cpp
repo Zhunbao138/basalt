@@ -1,3 +1,16 @@
+#include "basalt/models/qwen4exp/kernels/index_filter.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
+namespace basalt::kernels {
+void look_guide(const KvStreamMap&,float*,const int32_t*,void*);
+bool flash_batch(const KvStreamMap*, const KvDiskDev*, int, int, const int32_t*, const int32_t*,
+                 int, const QsaShapes&, void*, QsaSegTable);
+const void* flash_lane(const KvStreamMap&);
+void flash_resolve_slot(KvStreamMap, const QsaAttnPools&, const KvHostPools&, KvDiskDev,
+                        int, const int32_t*, const int32_t*, int, const QsaShapes&, void*,
+                        QsaSegTable, int, bool);
+}
 #include "common.hpp"
 #include "basalt/core/diag.hpp"
 #include "record.hpp"
@@ -76,6 +89,32 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     };
     // a batch window's rows are different sequences: the per-slot pointers come from the layer's table
     const QsaSegTable seg_tab{v_.batch_rec_ ? v_.d_qslots_[(size_t) qi] : nullptr, v_.d_qrows_, v_.d_qsegs_, (int) n, (int) n};
+    auto solo_scores=[&](void* stream) {
+        if (st.disk_index && st.idx_pooled_stride==128) {
+            IndexHints hints;
+            hints.slot[0]=index_hint(st.disk_index);
+            hints.solo_keys=st.idx_pooled;
+            hints.solo_dead=st.idx_dead;
+            if (index_scores(hints,{},v_.qidx_,v_.step_,int(n),int(v_.max_blocks_),s,
+                             v_.scores_,v_.sel_,int(v_.cap_),stream))return;
+        }
+        qsa_block_scores(st.idx_pooled,st.idx_pooled_stride,st.idx_dead,v_.qidx_,v_.step_,n,
+                         v_.max_blocks_,s,v_.scores_,stream,-1,true);
+    };
+    auto segment_scores=[&](void* stream) {
+        if (v_.batch_stream_ && st.disk_index && v_.slots_.size()<=IndexHints::max_slots) {
+            IndexHints hints;
+            bool ok=true;
+            for(size_t i=0;i<v_.slots_.size();++i) {
+                hints.slot[i]=index_hint(v_.slots_[i]->qsa_states[qi].disk_index);
+                ok=ok && hints.slot[i].words && hints.slot[i].bits==hints.slot[0].bits &&
+                    v_.slots_[i]->qsa_states[qi].idx_pooled_stride==128;
+            }
+            if(ok && index_scores(hints,seg_tab,v_.qidx_,v_.step_,int(n),int(v_.max_blocks_),s,
+                                   v_.scores_,v_.sel_,int(v_.cap_),stream))return;
+        }
+        qsa_block_scores_seg(seg_tab,v_.qidx_,v_.step_,n,v_.max_blocks_,s,v_.scores_,stream,true);
+    };
     auto kv_post = [&](const QsaDecKvPost& a, cudaStream_t q) {
         if (v_.batch_rec_) qsa_dec_kv_post_seg(a, seg_tab, (int) n, s, rope_scaling(), st.kv_int8, q);
         else qsa_dec_kv_post(a, n, s, rope_scaling(), q);
@@ -138,15 +177,15 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
                 kv_post(ia, v_.qs_[2]);
             }
             cudaStreamWaitEvent(v_.qs_[2], v_.qev_[4], 0);
-            qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, v_.qs_[2], true);
+            segment_scores(v_.qs_[2]);
             qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
         } else {
             PdlScope pz(pdl, true);   // the projections plain after the branch's wait, the rest programmatic
             bf16_gemv_fp32_mmvf_pair(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, ID,
                                      (const uint16_t*) wiq->data, v_.qidx_, IQ * ID, IQ * ID, N, n, v_.qs_[2]);
             qsa_dec_idx_post(kv_post_args(), q_post_args(), n, s, rope_scaling(), v_.qs_[2]);
-            qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n, v_.max_blocks_,
-                             s, v_.scores_, v_.qs_[2], -1, true);
+            solo_scores(v_.qs_[2]);
+            if(n==1 && st.kv_disk && st.kv_fp4) basalt::kernels::look_guide(st.map,v_.scores_,v_.step_,v_.qs_[2]);
             qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
         }
         cudaEventRecord(v_.qev_[2], v_.qs_[2]);
@@ -307,14 +346,46 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     bool attn_q8 = false;   // the merge wrote the q8_1 rows
     if (v_.batch_rec_) {   // each row selects and attends over its own slot's K/V, from the layer's table
         if (!qsaf_wide) {   // else on the selection's branch
-            qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, cs, true);
+            segment_scores(cs);
             qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, cs);
         }
         stamp(l, 11);
         // KV streaming: each streamed slot's selections resident in its own pool (device-side, in the graph)
         {
             PdlScope pr(pdl, qsaf_wide);   // after the top-k, or (wide) after the join of the selection's branch
-            if (v_.batch_stream_) kv_stream_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs);
+            if (v_.batch_stream_ && st.kv_disk) {
+                const int count=int(v_.slots_.size());
+                if(count>16) {err="invalid disk slot count";return false;}
+                KvStreamMap maps[16];
+                KvDiskDev disks[16];
+                for(int slot=0;slot<count;++slot) {
+                    const auto& q=v_.slots_[slot]->qsa_states[qi];
+                    if(!q.kv_disk || q.kv_disk_layer!=qi) {err="invalid NVFP4 batch slot";return false;}
+                    maps[slot]=q.map;
+                    disks[slot]=q.kv_disk->dev_for_layer(qi);
+                }
+                if (!flash_batch(maps,disks,count,int(qi),v_.sel_,v_.step_,int(v_.cap_),s,cs,seg_tab)) {
+                    // Single-session transport and optional split/predictive modes.
+                    const void* active[16]{};
+                    auto resolve=[&](int slot,bool issue){
+                        const auto& q=v_.slots_[slot]->qsa_states[qi];
+                        flash_resolve_slot(q.map,qsa_attn_pools(q),q.host,q.kv_disk->dev_for_layer(qi),
+                                           int(qi),v_.sel_,v_.step_,int(v_.cap_),s,cs,seg_tab,slot,issue);
+                    };
+                    for(int slot=0;slot<count;++slot) {
+                        const auto& q=v_.slots_[slot]->qsa_states[qi];
+                        const auto lane=flash_lane(q.map);
+                        if(!lane) {err="missing NVFP4 transport";return false;}
+                        for(int prev=slot-1;prev>=0;--prev)if(active[prev]==lane) {
+                            resolve(prev,false);
+                            active[prev]=nullptr;break;
+                        }
+                        resolve(slot,true);
+                        active[slot]=lane;
+                    }
+                    for(int slot=0;slot<count;++slot)if(active[slot])resolve(slot,false);
+                }
+            } else if (v_.batch_stream_) kv_stream_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs);
         }
         stamp(l, 12);
         if (st.kv_k8v5) {
@@ -332,9 +403,9 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     if (!qsaf_wide) {   // else on the selection's branch
         {
             PdlScope pb(pdl);   // after the query post kernel
-            qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n,
-                             v_.max_blocks_, s, v_.scores_, cs, -1, true);
+            solo_scores(cs);
         }
+        if(n==1 && st.kv_disk && st.kv_fp4) basalt::kernels::look_guide(st.map,v_.scores_,v_.step_,cs);
         PdlScope pt(pdl);   // after the scores kernel
         qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s,
                        v_.sel_, cs);

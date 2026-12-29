@@ -1,3 +1,4 @@
+#include "basalt/models/qwen4exp/kernels/index_filter.hpp"
 // src/models/qwen4exp/serve/commands.cpp - the protocol commands that reach Flash-Next's tiers.
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/program/qwen_forms.hpp"
@@ -189,10 +190,15 @@ Engine::~Engine() {
     }
     if (loan_return_.worker.joinable()) loan_return_.worker.join();
     ba_join();
+    // Read each card's counters after its own streams are drained, before
+    // either of the primary sessions is released.
+    const bool report_index = tp.active && o.kv_disk.empty() && ss.qsa_states && ss.qsa_alloc &&
+        basalt::core::index_hint(ss.qsa_states[ss.qsa_primary()].disk_index).words;
     {
         const basalt::core::OnDevice on0(0);
         if (adapt_stream != nullptr) (void) cudaStreamSynchronize(adapt_stream);
         (void) cudaDeviceSynchronize();
+        if (report_index && on0.ok()) basalt::kernels::index_filter_report(0);
         for (cudaEvent_t event : loan_return_.events) cudaEventDestroy(event);
         if (loan_return_.stream != nullptr) cudaStreamDestroy(loan_return_.stream);
         if (adapt_ev != nullptr) { cudaEventDestroy(adapt_ev); adapt_ev = nullptr; }
@@ -207,6 +213,7 @@ Engine::~Engine() {
     if (tp.active) {
         const basalt::core::OnDevice on1(tp.dev);
         (void) cudaDeviceSynchronize();
+        if (report_index && on1.ok()) basalt::kernels::index_filter_report(tp.dev);
     }
     if (rows_host_ != nullptr) cudaFreeHost(rows_host_);   // after the streams: the copy into it is synchronous, but no stream may still read it
     for (PfPart& p : pf_parts) {   // a read beside the decoding slots that ended with its own memory still held

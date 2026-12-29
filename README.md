@@ -1,3 +1,19 @@
+# Basalt v0.12.0 · Qwen4 256K on two GPUs
+
+[Technical report](experiments/tiered_kv/README.md) · [Chinese report](experiments/tiered_kv/REPORT.zh-CN.md) · [Build](experiments/tiered_kv/README.md#build) · [Exercise SSD backing](experiments/tiered_kv/README.md#try-the-ssd-profile)
+
+This Linux experiment keeps the Qwen4-35B-A3B-NVFP4 experts on two Blackwell GPUs.
+Each of 12 conversations has a 262,144-token window including generation and speculative lookahead.
+The launcher chooses RAM when available. On a tighter memory budget it keeps a pinned prefix in RAM
+and stores cold KV pages in two temporary NVMe files. No raw partition or elevated privileges are needed.
+
+The [v0.12.0 reference](experiments/tiered_kv/reference-v012.json) records 12 full-length greedy
+outputs as SHA-256 digests. The reports also keep the earlier v0.11 measurements for comparison.
+
+---
+
+## Upstream Basalt README
+
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B** (opt-in), **Hy4.1-flash**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, **Mistral 5 Nano** and **Muse Glimmer 1.5**. It runs

@@ -2,6 +2,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_disk_prefetch.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/log.hpp"
+#include "tp_predict.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -179,7 +180,8 @@ __device__ void thresh_stage_inline(const KvDiskPrefetchDev& pf, int lim, int n_
 template <int NQ>
 __device__ void score_hist_thresh_stage(const KvDiskPrefetchDev& pf, const float* __restrict__ q_idx,
                                         const int32_t* __restrict__ steps, int n_q, int pf_k,
-                                        uint8_t* __restrict__ pf_scores, int cta, int n_cta) {
+                                        uint8_t* __restrict__ pf_scores, int cta, int n_cta,
+                                        int shared_limit=-1, const float* scale_pairs=nullptr) {
     constexpr int NT = (NQ + 1) / 2;
     constexpr bool kUseMma = (NQ >= 2);
     constexpr int kSaW = kUseMma ? kPfWarps : 1;
@@ -201,7 +203,7 @@ __device__ void score_hist_thresh_stage(const KvDiskPrefetchDev& pf, const float
         int lim = static_cast<int>(lim64);
         const int nb0 = steps[kStepNBid];
         if (nb0 < lim) lim = nb0;
-        s_lim = lim > 0 ? lim : 0;
+        s_lim = shared_limit >= 0 ? shared_limit : (lim > 0 ? lim : 0);
     }
     __syncthreads();
     const int lim = s_lim;
@@ -278,8 +280,8 @@ __device__ void score_hist_thresh_stage(const KvDiskPrefetchDev& pf, const float
                     const int r1 = b0 + g + 8;
                     const bool v0 = full_chunk || (r0 < lim);
                     const bool v1 = full_chunk || (r1 < lim);
-                    const float ks0 = v0 ? __half2float(__ushort_as_half(__ldg(scales + r0))) : 0.0f;
-                    const float ks1 = v1 ? __half2float(__ushort_as_half(__ldg(scales + r1))) : 0.0f;
+                    const float ks0 = v0 ? (scale_pairs ? __ldg(scale_pairs + 2 * r0) : __half2float(__ushort_as_half(__ldg(scales + r0)))) : 0.0f;
+                    const float ks1 = v1 ? (scale_pairs ? __ldg(scale_pairs + 2 * r1) : __half2float(__ushort_as_half(__ldg(scales + r1)))) : 0.0f;
 
                     int acc[NT][4];
 #pragma unroll
@@ -363,7 +365,7 @@ __device__ void score_hist_thresh_stage(const KvDiskPrefetchDev& pf, const float
                     const int64_t b_safe = valid ? static_cast<int64_t>(b) : 0;
                     const int4 k16 = valid ? __ldg(codes16 + b_safe * 8 + sub) : make_int4(0, 0, 0, 0);
                     const float ks =
-                        (valid && sub == 0) ? __half2float(__ushort_as_half(__ldg(scales + b_safe))) : 0.0f;
+                        (valid && sub == 0) ? (scale_pairs ? __ldg(scale_pairs + 2 * b_safe) : __half2float(__ushort_as_half(__ldg(scales + b_safe)))) : 0.0f;
 #pragma unroll
                     for (int t = 0; t < NQ; ++t) {
                         if (t >= n_q) break;
@@ -502,7 +504,74 @@ disk_pf_collect_kernel(KvDiskPrefetchDev pf, const int32_t* __restrict__ page_ta
     collect_stage(pf, page_table, pf_scores, n_q, max_emit, (int) blockIdx.x, (int) gridDim.x);
 }
 
+// A block row on the Y axis owns one conversation. Reuse the packed
+// filter's signed 8-bit keys and float scales. No extra per-layer index.
+__global__ void __launch_bounds__(kPfThreads)
+tp_score(const __grid_constant__ TpPredict p,const float* q,const int* steps,int topk) {
+    const int i=blockIdx.y;
+    auto& work=*p.candidates[i];
+    const auto& h=p.hints.slot[i];
+    int row=0,rows=0;
+    for (int j=0;j<p.seg.n_seg;++j) {
+        auto seg=p.seg.segs[j];
+        if (seg.slot==i && seg.first>=0 && seg.len>0 && seg.first<=p.seg.n_rows-seg.len) {
+            row=seg.first;
+            rows=min(seg.len,2);
+            break;
+        }
+    }
+    // Only probe a cold region again after a rewind or 1024 new tokens.
+    // All CTAs observe the previous completed window's counters. The
+    // subsequent submission kernel owns the update and reset.
+    const int layer=p.layer;
+    const int pos=rows ? steps[row*kStepCount+kStepPos] : -1;
+    const bool fresh=pos<=work.previous[layer] || pos-work.start[layer]>=1024;
+    const int sent=work.sent[layer], hits=work.hits[layer];
+    const bool poor=(sent>=8 && 2*hits<sent) || (sent>=16 && 4*hits<3*sent);
+    if (!rows || (!fresh && poor)) {
+        if (!blockIdx.x && !threadIdx.x) {
+            work.position=pos;
+            work.rows=work.base=0;
+            work.ctl[kKvDiskPfMaxRows]=0;
+            work.ctl[kKvDiskPfMaxRows+2]=0;
+        }
+        return;
+    }
+    // Uncommitted keys and short prefixes using exact FP32 storage must
+    // never be interpreted as INT8. The hint may trail the live decode.
+    const int lo=max(p.first[i],h.first);
+    const int hi=min(min(*h.end,h.capacity),min(int(*p.flushed[i]),steps[row*kStepCount+kStepNBid]));
+    const int lim=rows>0 ? max(0,hi-lo) : 0;
+    if (!blockIdx.x && !threadIdx.x) { work.base=lo;work.rows=rows;work.position=pos; }
+    KvDiskPrefetchDev pf{};
+    pf.idx_q8p_codes=reinterpret_cast<int8_t*>(h.words)+int64_t(lo-h.first)*128;
+    pf.max_blocks=65536;
+    pf.pf_hist=work.hist;
+    pf.pf_ctl=work.ctl;
+    score_hist_thresh_stage<2>(pf,q+int64_t(row)*512,steps+row*kStepCount,rows,topk,
+                              work.scores,blockIdx.x,gridDim.x,lim,h.scale_error+2*(lo-h.first));
+}
+__global__ void __launch_bounds__(kPfThreads)
+tp_collect(const __grid_constant__ TpPredict p) {
+    const int i=blockIdx.y;
+    auto& work=*p.candidates[i];
+    KvDiskPrefetchDev pf{};
+    pf.max_blocks=65536;
+    pf.pf_ctl=work.ctl;
+    pf.pf_blocks=work.ids;
+    collect_stage(pf,p.seg.slots[i].map.page_table+work.base,work.scores,
+                  work.rows,64,blockIdx.x,gridDim.x);
+}
+
+
 }  // namespace
+
+void tp_select_early(const TpPredict& p,int slots,const float* query,const int* steps,int k,void* stream) {
+    auto cs=static_cast<cudaStream_t>(stream);
+    tp_score<<<dim3(48,slots),kPfThreads,0,cs>>>(p,query,steps,k);
+    tp_collect<<<dim3(12,slots),kPfThreads,0,cs>>>(p);
+    check_pf("TP2 host-tier selector");
+}
 
 void kv_disk_idx_q8p_quantize_range(const float* idx_pooled, int64_t pooled_stride, const KvDiskPrefetchDev& pf,
                                     int64_t b0, int64_t b1, void* stream) {

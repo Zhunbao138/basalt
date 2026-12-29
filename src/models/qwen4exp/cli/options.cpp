@@ -154,8 +154,9 @@ std::optional<int> validate_kv_streaming(const Options& o) {
 
 const char* kv_disk_error(const Options& o, bool split_mode) {
     if (o.kv_disk.empty()) return nullptr;
-    if (o.kv != "int8" && o.kv != "fp16")
-        return "--kv-disk requires --kv int8 or fp16";
+    const bool tp_fp4 = o.kv == "nvfp4" && o.gpus.mode == basalt::program::GpuMode::Tensor && o.gpus.cards.size() == 2;
+    if (o.kv != "int8" && o.kv != "fp16" && !tp_fp4)
+        return "--kv-disk requires --kv int8 or fp16, or an NVFP4 TP2 server";
     // The floor is the run's own window: the normalized width's resolves (whole top-k selections per query,
     // kv_stream.hpp) must fit resident at once. 8-row windows - main's widest - keep the old 20,480 cells.
     const int64_t min_cells = basalt::core::qsa_kv_resident_min_for_rows(kv_stream_window_rows(o));
@@ -169,8 +170,14 @@ const char* kv_disk_error(const Options& o, bool split_mode) {
                   " for this run's verify windows";
         return min_err.c_str();
     }
-    if (o.max_running > 1 || o.batch > 1)
+    if (!tp_fp4 && (o.max_running > 1 || o.batch > 1))
         return "--kv-disk currently supports only a single active conversation (--max-running 1)";
+    if (tp_fp4 && (o.max_running > 16 || o.batch > 16 || (o.max_context != 1048576 && o.max_context != 524288 && o.max_context != 262144)))
+        return "NVFP4 disk needs up to sixteen slots, 262144, 524288 or 1048576 tokens per slot";
+    if (tp_fp4 && (o.kv_resident < 20480 || o.kv_resident % 4096 || o.kv_resident >= o.max_context))
+        return "NVFP4 disk needs a smaller resident set, in multiples of 4096 tokens, at least 20480";
+    if (tp_fp4 && kv_stream_window_rows(o) > 16)
+        return "NVFP4 disk accepts at most 16 rows per sequence";
     if (o.conversation_cache_mib > 0 || o.conversation_cache_disk_mib > 0)
         return "--kv-disk does not support conversation parking/restoration (--conversation-cache-mib / --conversation-cache-disk-mib)";
     if (split_mode || o.diag_gpu_same) return "--kv-disk does not support --gpu-mode split";

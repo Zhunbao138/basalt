@@ -333,6 +333,24 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     if (const auto code = cli::validate_kv_streaming(o)) return *code;
     if (const auto code = cli::validate_kv_disk(o, split_mode)) return *code;
     if (!o.kv_disk.empty()) o.conversation_cache_slots = 0;
+    if (!o.kv_disk.empty() && o.kv == "nvfp4") {
+        if (!tensor_mode || !o.serve || o.gpus.cards.size()!=2) {
+            basalt::log::error("basalt", "NVFP4 disk expects a two-rank tensor server");
+            return 2;
+        }
+        // A disk slot owns its ring, scale tables and committed watermark.
+        // A running-state checkpoint can never move to a different slot.
+        o.conversation_cache_mib = 0;
+        const char* local = std::getenv("BKV_SLOT_CACHE");
+        if (!local || std::string(local) != "1") o.prompt_cache = 0;
+        if (o.prompt_cache > 0) {
+            o.slot_local_grid = true;
+            o.prompt_cache_root = 0;
+            o.prompt_cache_every = 0;
+            basalt::log::info("basalt serve", "DISK_PREFIX mode=slot-local cut=native checkpoints=%d pool_mib=%lld copies=0",
+                              (int) o.prompt_cache, (long long) o.checkpoint_pool_mib);
+        }
+    }
     basalt::core::qsa_set_kv_resident(o.kv_resident);
     // a streamed context under the widened minimum still runs: the plan keeps the minimum, and the run says so once
     if (o.kv_resident > 0 && o.kv_resident < basalt::core::qsa_kv_resident_min())

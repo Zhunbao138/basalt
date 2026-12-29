@@ -118,6 +118,26 @@ Flow Request::read_prompt() {
     }
     limit_parts();
     shared_at = runtime_.shared_prompt_cuts(ids32);
+    // A common prefix ending inside a TP chunk changes the attention tail,
+    // especially if the remainder switches to the short-read decode path.
+    // Only share complete native chunks on the 256K text profile. Ordinary
+    // turn checkpoints and continuation reads retain their original stops.
+    if (!shared_at.empty() && runtime_.o.max_context == 262144 && runtime_.req_imgs.empty() &&
+        runtime_.live_imgs.empty() && !runtime_.o.slot_local_grid) {
+        auto& model = runtime_.slot_session(0);
+        const int64_t grid = model.prefill_mixed_chunk_rows();
+        if (grid == 4096 && model.prompt_fold_turn_limit() > 0) {
+            const int64_t tail = model.prompt_fold_turn_limit();
+            const int64_t last = turn_at > 0 ? turn_at : n - 1;
+            for (auto& cut : shared_at) {
+                cut -= cut % grid;
+                if (last - cut <= tail) cut -= grid;
+            }
+            std::erase_if(shared_at, [&](int64_t cut) {
+                return root_at > 0 || read_from % grid || cut <= read_from || cut <= tail;
+            });
+        }
+    }
     // A checkpoint cannot split projected rows. Keep its boundary before that block.
     for (int64_t& cut : shared_at) {
         for (const auto& image : runtime_.req_imgs) {
@@ -139,6 +159,29 @@ Flow Request::read_prompt() {
         const int64_t pictures = media_end_boundary(runtime_.req_imgs, ids, runtime_.o.image_pad_id, runtime_.o.video_pad_id);
         const int64_t from = std::max(at, pictures);
         stride_at = stride_stops(from, last, root_at, prompt_checkpoint_rows(), basalt::program::conv_cache::kStrides);
+    }
+    if (runtime_.o.slot_local_grid && runtime_.o.prompt_cache > 0) {
+        // Keep the final projection the same shape on a hit and on a cold
+        // read. A stop at a role header changes its shape even without a hit.
+        // On 256K text keep the same final projection as the ordinary
+        // prompt-cache path. The prefix still belongs only to this slot.
+        const int64_t text_turn = runtime_.o.max_context == 262144 && turn_at > 0 ? turn_at : n - 1;
+        root_at = document_at = turn_at = -1;
+        stride_at.clear();
+        // A short request can interrupt admission (BYIELD). A resumed
+        // read may create new checkpoints for a later API call only when
+        // this slot holds the same original prompt on its native TP grid.
+        auto& model = runtime_.slot_session(0);
+        const int grid = model.prefill_mixed_chunk_rows();
+        const bool resumable = !resumed_partial ||
+            (resumed_from0 && grid > 0 && at > 0 && at % grid == 0 &&
+             (resumed_chunk == 0 || resumed_chunk == grid));
+        if (turn_end == n && !ppl && !geni && req_score < 0 && runtime_.req_imgs.empty() &&
+            runtime_.live_imgs.empty() && !req_decode_only && resumable && n - 1 > at) {
+            turn_at = text_turn;
+            const auto cut = model.fixed_prompt_prefix_cut(0, turn_at);
+            if (cut && *cut > at && *cut < turn_at) stride_at.push_back(*cut);
+        }
     }
     std::vector<int64_t> stops{root_at, document_at, media_prefix_at, media_at, turn_at, n - 1};
     stops.insert(stops.end(), stride_at.begin(), stride_at.end());

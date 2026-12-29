@@ -1,15 +1,20 @@
+#include "../decode/ram_index.hpp"
 // src/models/qwen4exp/serve/session.cpp - a slot as a session of the shared engine: its windows on the verifier, its kept
 // rows committed at once, its drafts from the drafter's store of the slot, its cells, state and prompt reads.
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/decode/series.hpp"
+#include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
 #include "slot_read.hpp"
 #include "../load/window_rows.hpp"
 #include <utility>
+#include <cstring>
+#include <cstdlib>
 #include <vector>
 
+namespace basalt::kernels { cudaError_t mixed_route_stats(unsigned long long*); }
 namespace basalt::models::qwen4exp::serve {
 
 using basalt::model::Result;
@@ -38,6 +43,49 @@ bool Session::experts_all_resident() const {
     const int64_t experts = e_.g.n_layers * e_.g.n_expert;
     return e_.stages.empty() && !e_.peer.valid() && e_.xpeers.empty() && e_.ver.zero_doorbell() && experts > 0 &&
            (int64_t) e_.host_res.size() == experts && experts_home(e_.host_res, 0, experts);
+}
+
+// Disk-backed TP keeps the expert cache fixed. Check counts on every window,
+// and validate the actual lookup tables at prompt/batch boundaries and periodically.
+// These copies are deliberately outside graph capture and the per-layer path.
+bool Session::audit_experts(const char* phase, int width, unsigned mask, int64_t lo, int64_t hi, std::string& err) {
+    if ((!e_.tp.active || e_.o.kv_disk.empty()) && std::getenv("BKV_AUDIT") == nullptr) return true;
+    auto& t = e_.tp;
+    const int64_t n = e_.g.n_layers * e_.g.n_expert;
+    if (n < 1 || !t.active || e_.xcache.resident() != n || t.cache.resident() != n ||
+        e_.xcache.slots() != n || t.cache.slots() != n ||
+        (int64_t)e_.host_res.size() != n || (int64_t)t.host_res.size() != n ||
+        !e_.ver.zero_doorbell() || !t.ver.zero_doorbell()) {
+        err = "TP disk run requires full GPU experts and two device-only verifiers";
+        return false;
+    }
+    if (++audited_windows_ % 64 && audited_mask_ == mask && (width || lo > 0)) return true;
+    audited_mask_ = mask;
+    std::vector<int32_t> map(n);
+    auto check = [&](int dev, auto& cache, auto& h, const int32_t* d) {
+        const basalt::core::OnDevice current(dev);
+        if (std::getenv("BKV_DIRECT_AUDIT") && width && e_.o.kv_disk.empty()) {
+            unsigned long long counts[3]{};
+            if (basalt::kernels::mixed_route_stats(counts)!=cudaSuccess) return false;
+            basalt::log::info("basalt serve","MIXED_ROUTE gpu=%d calls=%llu copied=%llu direct=%llu",
+                              dev,counts[0],counts[1],counts[2]);
+        }
+        if (!d || cudaMemcpy(map.data(), d, n*sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+        std::vector<unsigned char> seen(n, 0);
+        for (int64_t k = 0; k < n; ++k) {
+            const int32_t slot = map[k];
+            if (slot < 0 || slot >= n || seen[slot]++ || slot != h[k] ||
+                slot != cache.slot_of(k/e_.g.n_expert, k%e_.g.n_expert)) return false;
+        }
+        return true;
+    };
+    if (!check(0, e_.xcache, e_.host_res, e_.thits.d_res) || !check(t.dev, t.cache, t.host_res, t.d_res)) {
+        err = "TP GPU expert map is incomplete, duplicated, or inconsistent with the cache";
+        return false;
+    }
+    basalt::log::info("basalt serve", "EXPERT_AUDIT phase=%s width=%d mask=%x pos=%lld..%lld rank0=%lld rank1=%lld expected=%lld",
+                      phase, width, mask, (long long)lo, (long long)hi, (long long)n, (long long)n, (long long)n);
+    return true;
 }
 
 Session::Session(Engine& e, int b) : e_(e), b_(b) {
@@ -189,6 +237,16 @@ bool Session::batch_forward(const basalt::model::BatchView& v, std::string& err)
         ss[i] = static_cast<Session*>(v.ss[i]);   // the driver checked they are this model's
         ss[i]->solo_win_ = false;                    // (a slot that ran alone before runs in this window's rows now)
     }
+    if (v.n) {
+        int64_t lo = v.reqs[0].pos, hi = lo;
+        unsigned mask = 0;
+        for (int i = 0; i < v.n; ++i) {
+            mask |= 1u << (unsigned(ss[i]->b_) % 32);
+            if (v.reqs[i].pos < lo) lo = v.reqs[i].pos;
+            if (v.reqs[i].pos > hi) hi = v.reqs[i].pos;
+        }
+        if (!audit_experts("batch", v.n, mask, lo, hi, err)) return false;
+    }
     return e_.slot_windows(ss, v.reqs, v.n, err);
 }
 
@@ -270,6 +328,7 @@ const int32_t* Session::batch_draw(const basalt::model::BatchView& v, int i, std
 Result Session::decode_window(const basalt::model::DecodeRequest& r) {
     Session* self = this;
     std::string err;
+    if (!audit_experts("solo", 1, 1u << (unsigned(b_) % 32), r.pos, r.pos, err)) return {Status::Error, err};
     // a lone running slot takes the verifier's solo windows (captured graphs, no segment tables): faster than a batch window of one
     e_.solo_err_.clear();
     solo_win_ = e_.solo() || e_.solo_enter(b_, r.pos);
@@ -711,6 +770,10 @@ Result Session::set_history(const int32_t* tokens, int64_t n) {
 // every read there does) and the windows run between them. With the split on, a read stays one part across the cards:
 // chunks on CUDA0 alone would read the queued prompts of a burst about three times slower than the split does.
 int Session::prefill_window_rows() const {
+    // Grouped admission for offline bursts. The first sequence waits during
+    // the remaining prompts so that all slots can decode the same batch.
+    // Interactive clients leave the normal interleaved schedule enabled.
+    if (const auto* group=std::getenv("BKV_GROUP"); group && *group=='1') return 0;
     if (e_.o.batch <= 1) return 0;
     if (!e_.peer.valid()) return kBetweenRows;
     return e_.xpeers.empty() && !e_.o.peer_exclusive && !e_.split_ready ? kBetweenRowsPeer : 0;
@@ -761,6 +824,50 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
     if (!reading_ && !e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();   // counts this prompt's routing for the usage seed
     reading_ = true;
     const int64_t stopped = e_.slot_read(b_, r, err, this);
+    if (stopped == 0 && !audit_experts("prefill", 0, 0, r.pos, r.pos + r.n_tokens, err)) return {Status::Error, err};
+    // In the RAM experiment, compare each completed FP32 host row on the
+    // two ranks. Host VMM mappings are CPU-readable after both streams end.
+    if (stopped == 0 && e_.tp.active && std::getenv("BKV_FILTER_CHECK") &&
+        !basalt::core::ram_index_shared(e_.tp_slot_state(b_))) {
+        const auto& a = e_.slot_state(b_);
+        const auto& b = e_.tp_slot_state(b_);
+        if (a.qsa_alloc != b.qsa_alloc || !e_.cards_idle("checking TP keys", err))
+            return {Status::Error, "cannot inspect TP keys"};
+        const uint64_t start = basalt::core::qsa_index_prefix(a.max_cells);
+        const uint64_t end = uint64_t((r.pos + r.n_tokens) / 4) * 512;
+        uint64_t compared = 0, different = 0;
+        if (end > start) for (int64_t j = 0; j < a.qsa_alloc; ++j) {
+            const auto& x = a.qsa_states[a.qsa_ord0 + j];
+            const auto& y = b.qsa_states[b.qsa_ord0 + j];
+            if (!x.disk_index || !y.disk_index || x.idx_pooled_stride != 128 || y.idx_pooled_stride != 128 ||
+                end > uint64_t(a.max_cells / 4) * 512 || b.max_cells != a.max_cells) continue;
+            const auto* p = reinterpret_cast<const unsigned char*>(x.idx_pooled) + start;
+            const auto* q = reinterpret_cast<const unsigned char*>(y.idx_pooled) + start;
+            compared += end - start;
+            if (std::memcmp(p, q, end - start)) {
+                ++different;
+                if (!b_) {
+                    size_t mismatched = 0, match_mib = 0;
+                    for (size_t k = 0; k + 512 <= end - start; k += 512)
+                        mismatched += std::memcmp(p + k, q + k, 512) != 0;
+                    for (size_t k = 0; k + (2u << 20) <= end - start; k += (2u << 20))
+                        if (!std::memcmp(p + k, q + k, 2u << 20)) match_mib += 2;
+                    basalt::log::info("basalt serve", "RAM_KEY_DIFF layer=%d rows=%llu total=%llu same_mib=%llu",
+                        int(j), (unsigned long long)mismatched, (unsigned long long)((end-start)/512),
+                        (unsigned long long)match_mib);
+                }
+            }
+        }
+        basalt::log::info("basalt serve", "RAM_INDEX_CHECK slot=%d bytes=%llu differing_layers=%llu",
+                          b_, (unsigned long long)compared, (unsigned long long)different);
+    }
+    if (stopped == 0 && e_.tp.active && r.pos + r.n_tokens >= basalt::core::frozen_cells(e_.o.max_context) &&
+        basalt::core::ram_pair_bytes(e_.o.max_context, e_.o.batch, e_.o.prompt_cache, e_.o.prefill_chunk) &&
+        !basalt::core::ram_index_shared(e_.tp_slot_state(b_))) {
+        if (!e_.cards_idle("deduplicating immutable TP2 keys", err) ||
+            !basalt::core::ram_index_join(e_.slot_state(b_), e_.tp_slot_state(b_), e_.tp.dev, b_, false, err))
+            return {Status::Error, err};
+    }
     if (stopped == 0) {
         // windows run before the next chunk on the whole expert cache: the loan goes back
         if (r.between && r.rows_after > 0 && !e_.read_pause(err)) return {Status::Error, err};

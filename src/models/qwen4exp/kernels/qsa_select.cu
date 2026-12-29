@@ -119,3 +119,5 @@ bool qsa_two_pass_stats(unsigned long long* out, bool reset, void* stream) {
 }
 
 }  // namespace basalt::kernels
+
+#include "index_filter.cuh"

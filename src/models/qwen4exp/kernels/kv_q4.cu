@@ -104,7 +104,12 @@ __global__ void kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restr
     const uint16_t d = FP4 ? fp4_group(x, t, byte) : q4_group(x, t, byte);
     const long long page = (long long) table[pos / page_size];
     if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, t, d, byte);
-    if (host.k_q4 != nullptr)
+    if (host.ring_blocks>0 && host.k_q4) {
+        const long long row=(((pos/page_size)%host.ring_blocks)*kv_heads+h)*page_size + pos%page_size;
+        const long long group=row*(head_dim/32)+b;
+        if (!t) (is_v?host.v_scale:host.k_scale)[group]=d;
+        if (t<16) (is_v?host.v_q4:host.k_q4)[group*16+t]=byte;
+    } else if (host.k_q4 != nullptr)
         q4_store(is_v ? host.v_q4 : host.k_q4, ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size), b, t,
                  d, byte);
 }

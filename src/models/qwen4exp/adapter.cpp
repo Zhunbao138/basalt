@@ -65,6 +65,10 @@ public:
                 }
                 why = plan.why;
             }
+            if (requested != o.batch && !static_cast<const Options&>(o).kv_disk.empty()) {
+                log::error("basalt generate", "disk TP requires all %d requested slots and full experts: %s", requested, why.c_str());
+                return 1;
+            }
             if (requested != o.batch)
                 log::warn("basalt generate", "tensor: %d of %d slots admitted before load: %s", o.batch, requested, why.c_str());
         }

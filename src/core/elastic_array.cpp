@@ -134,8 +134,8 @@ bool ElasticArray::open(uint64_t bytes, std::string& err, uint32_t step_granules
     return true;
 }
 
-bool ElasticArray::open_at(uint8_t* base, uint64_t bytes, std::string& err, uint32_t step_granules) {
-    const uint64_t g = vmm::supported() ? vmm::granularity() : 0;
+bool ElasticArray::open_at(uint8_t* base, uint64_t bytes, std::string& err, uint32_t step_granules, bool host_vmm) {
+    const uint64_t g = host_vmm ? vmm::host_granularity() : (vmm::supported() ? vmm::granularity() : 0);
     if (base_ != nullptr || g == 0 || base == nullptr || (uint64_t) (uintptr_t) base % g != 0 || bytes == 0 || bytes % g != 0) {
         err = "a borrowed range takes virtual memory management and whole granules from a granule";
         return false;
@@ -151,6 +151,7 @@ bool ElasticArray::open_at(uint8_t* base, uint64_t bytes, std::string& err, uint
     step_ = g <= std::numeric_limits<uint64_t>::max() / mult ? g * mult : g;
     reserved_ = bytes;
     base_ = base;
+    host_vmm_ = host_vmm;
     borrowed_ = true;
     return true;
 }

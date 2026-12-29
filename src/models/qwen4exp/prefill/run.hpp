@@ -63,6 +63,17 @@ struct Prefill::Run {
     // the first chunk may be shorter (head_chunk_); the rest are m.T long
     const int64_t head = first_stage && n > m.T ? std::min(owner.head_chunk_, m.T) : 0;
     const cudaStream_t cs = (cudaStream_t) m.cs;
+    float* prompt_scores = nullptr;
+    // Local to this read. A new run (including a resumed request) starts
+    // with no trusted BF16 rows. Layer indices belong to this slot only.
+    int retained_keys[10]{};
+    ~Run() {
+        // The OnDevice guard still owns the rank and all consumers use cs.
+        if (prompt_scores && cudaFreeAsync(prompt_scores,cs) != cudaSuccess)
+            std::fprintf(stderr,"QSA prompt score release failed\n");
+    }
+    Run(const Run&) = delete;
+    Run& operator=(const Run&) = delete;
     const bool ple_on = ss.ple.ready() && LB <= 1 && 1 < LE;
     // the PLE block batched over the chunk: a BF16 or GGUF-native key (else token by token)
     const bool ple_batch = ple_on &&

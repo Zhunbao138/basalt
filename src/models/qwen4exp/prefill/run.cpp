@@ -1,3 +1,8 @@
+#include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
+namespace basalt::kernels {
+void miss_retire(const void*);
+bool miss_fill(KvDiskBacking&,const void*,uint8_t**,const size_t*,void*);
+}
 #include "run.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
@@ -67,6 +72,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 }
 
 bool Prefill::Run::execute() {
+    if(m.tp_sync && ss.kv_disk) {
+        if(ss.qsa_states[ss.qsa_primary()].kv_disk!=ss.kv_disk) {
+            err="prefill: attention layers and disk view refer to different slots";
+            return false;
+        }
+        basalt::kernels::miss_retire(&m);
+    }
     // The direct successor's future lives on the Prefill object. Intermediate
     // stages therefore do not drain the complete remaining GPU chain here.
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
@@ -144,6 +156,25 @@ bool Prefill::Run::finish() {
     static const bool tp_check = basalt::core::exp_flag("qsa_two_pass_check", 0) != 0 &&
                                  basalt::core::exp_flag("qsa_select_3x", 0) == 0;
     if (tp_check) log_two_pass_counts(m.cs);
+    // TP2's own scratch only. Exclude any borrowed expert-cache slots or
+    // workspace supplied by the caller, and never retain partial/dirty pages.
+    if (m.tp_sync && ss.kv_disk && m.T>0 && n>0 && pos0+n>=32768 &&
+        ss.qsa_states[ss.qsa_primary()].kv_fp4 && s.page_size==4 &&
+        s.n_head_kv==1 && s.head_dim==256) {
+        const size_t t=size_t(m.T);
+        auto own=[&](void* address)->uint8_t*{
+            return std::find(m.owned.begin(),m.owned.end(),address)==m.owned.end() ?
+                nullptr : static_cast<uint8_t*>(address);
+        };
+        uint8_t* ptr[]={own(m.region),own(m.R),own(m.tp_bo32),own(m.ple_emb),
+                        own(m.stage.k_q4),own(m.stage.v_q4),own(m.bo),own(m.act_i8)};
+        size_t nbytes[]={size_t(m.region_bytes),t*D*4,m.tp_bo32_floats*4,t*N*4,
+                         size_t(ss.kv_disk->max_blocks())*576,size_t(ss.kv_disk->max_blocks())*576,t*N*2,t*D};
+        if(!basalt::kernels::miss_fill(*ss.kv_disk,&m,ptr,nbytes,m.cs)) {
+            err="prefill: failed to read SSD for workspace cache";
+            return false;
+        }
+    }
     owner.stats_.ms_total += ms_since(t_start);
     return true;
 }

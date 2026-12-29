@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -88,18 +89,19 @@ struct KvDiskDevCtl {
 inline KvDiskBytes kv_disk_bytes(const QsaShapes& s, int n_layers, int64_t max_blocks, int64_t staging_blocks,
                                  int fmt = kKvInt8) {
     const uint64_t elems = (uint64_t) s.n_head_kv * (uint64_t) s.page_size * (uint64_t) s.head_dim;
-    const uint64_t half_code_bytes = elems * (fmt == kKvF16 ? 2ull : 1ull);   // K (or V): 1 B/elem int8, 2 B/elem fp16
+    const uint64_t half_code_bytes = fmt == kKvQ4 ? elems/2 : elems * (fmt == kKvF16 ? 2ull : 1ull);   // K (or V): 1 B/elem int8, 2 B/elem fp16
     const uint64_t page_bytes = half_code_bytes * 2;                         // one block: K + V
-    const uint64_t scale_elems = fmt == kKvInt8
+    const uint64_t scale_elems = fmt == kKvQ4 ? elems/32 : fmt == kKvInt8
                                      ? (uint64_t) s.n_head_kv * (uint64_t) s.page_size * (uint64_t) (s.head_dim / KV_Q8_GROUP)
                                      : 0;
     const uint64_t half_scale_bytes = scale_elems * 2;   // FP16 scales, K and V (int8 only)
-    const uint64_t pf_cap = (uint64_t) (staging_blocks < kKvDiskMaxPrefetchBlocks ? staging_blocks : kKvDiskMaxPrefetchBlocks);
-    const uint64_t q8p_vram = s.idx_dim > 0
+    // NVFP4 shares the decode index and per-slot queues with the batched selector.
+    const uint64_t pf_cap = fmt == kKvQ4 ? 0 : (uint64_t) (staging_blocks < kKvDiskMaxPrefetchBlocks ? staging_blocks : kKvDiskMaxPrefetchBlocks);
+    const uint64_t q8p_vram = fmt != kKvQ4 && s.idx_dim > 0
                                   ? (uint64_t) n_layers * (uint64_t) max_blocks * ((uint64_t) s.idx_dim + sizeof(uint16_t)) +
                                         (uint64_t) n_layers * sizeof(int32_t)
                                   : 0;
-    const uint64_t pf_vram = (uint64_t) kKvDiskPfMaxRows * (uint64_t) kKvDiskPfHistBins * sizeof(uint32_t) +
+    const uint64_t pf_vram = fmt == kKvQ4 ? 0 : (uint64_t) kKvDiskPfMaxRows * (uint64_t) kKvDiskPfHistBins * sizeof(uint32_t) +
                              (uint64_t) (kKvDiskPfMaxRows + 8) * sizeof(int32_t);
     KvDiskBytes b;
     b.pinned = sizeof(KvDiskDoorbell) + (uint64_t) staging_blocks * 2 * sizeof(int32_t) +
@@ -148,17 +150,17 @@ struct KvDiskCounters {
 /// Shared disk backing store + single async I/O worker for all layers of a single active conversation.
 class KvDiskBacking {
 public:
-    KvDiskBacking() = default;
+    KvDiskBacking();
     ~KvDiskBacking();
 
     KvDiskBacking(const KvDiskBacking&) = delete;
     KvDiskBacking& operator=(const KvDiskBacking&) = delete;
 
     /// Initializes the backing file in `dir`, shared staging buffers, and the host I/O worker.
-    /// `fmt`: kKvInt8 (default; 4096 B codes + per-64 FP16 scales) or kKvF16 (unquantized; 8192 B raw FP16 K/V).
+    /// The NVFP4 backend takes one 1024-byte block per four cells per rank.
     bool init(const std::string& dir, int n_layers, int64_t max_blocks, const QsaShapes& s, std::string& err,
               int64_t ring_blocks = kKvDiskDefaultRingBlocks, int64_t staging_blocks = kKvDiskMaxWindowBlocks,
-              int fmt = kKvInt8);
+              int fmt = kKvInt8, int disk_slot = 0, int resident_blocks = 0);
 
     /// Stops the worker, releases CUDA/host buffers, and closes the backing file (DirectFile cleans it up on close).
     void release();
@@ -189,6 +191,9 @@ public:
 
     /// Waits for any in-flight `begin_flush_from_stage` operation to finish. Safe to call when idle.
     bool wait_async_flush(std::string& err);
+    /// True if this layer has a pinned copy of all old pages and is
+    /// the current appender. Appending complete pages preserves that prefix.
+    bool has_prompt_prefix(int layer, int64_t blocks) const;
 
     /// Loads committed blocks `[first_block, n_blocks)` from disk/ring into the same blocks of GPU staging `stage` for
     /// prefill.
@@ -236,6 +241,10 @@ public:
     bool has_error() const;
     std::string last_error() const;
     KvDiskCounters counters() const;
+    void retire_prefix(int rank);
+    static bool resize_prefix_pair(KvDiskBacking* a, KvDiskBacking* b, int64_t end, bool retire, std::string& err);
+    // Quiescent TP2 only, on this rank's device. Discard read-only copies.
+    bool trim_prompt(std::string& err);
     void reset_counters();
     /// Total host RAM currently held by this backing store plus registered layer rings.
     uint64_t host_bytes() const;
@@ -296,6 +305,17 @@ private:
     std::string file_path_;
     int n_layers_ = 0;
     int64_t max_blocks_ = 0;
+    int disk_slot_ = 0;
+    // The immutable file offset space stays disjoint. Prefix pages have
+    // exactly one authoritative home in mapped RAM instead of on disk.
+    struct PrefixPlanes;
+    std::unique_ptr<PrefixPlanes> prefix_planes_;
+    uint8_t* hot_codes_ = nullptr;
+    int64_t hot_pages_ = 0;
+    uint64_t mapped_bytes_ = 0, ram_writes_ = 0;
+    uint8_t* hot_at(int layer, int64_t page) const {
+        return hot_codes_ + (int64_t(layer) * hot_pages_ + page) * 1024;
+    }
     int64_t ring_blocks_ = 0;
     int64_t staging_blocks_ = 0;
     QsaShapes shapes_{};

@@ -260,7 +260,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         if (!ss.kv_disk->prepare_decode_pos(pos0, shapes_of(g).page_size, rewound, err)) return false;
         if (rewound) {
             for (int64_t j = 0; j < ss.qsa_alloc; ++j)
-                kv_stream_reset(ss.qsa_states[ss.qsa_ord0 + j].map, cs_);
+                if (!kv_disk_rewind(ss.qsa_states[ss.qsa_ord0 + j].map, pos0/shapes_of(g).page_size, cs_, err)) return false;
         }
     }
     // Make room before refresh_ar selects the variant. The loan can move experts out of VRAM.

@@ -38,6 +38,19 @@ void tensor_cards(const model::MemoryAsk& ask, const Options& o, const PlanPack&
         (int64_t) k.dc.targets.size() * g.n_embd) : 0;
     p.host.pinned = embd + 2 * k.dflash2_book + taps +
                     2 * (uint64_t) sessions * core::session_host_bytes(session_g, want);
+    if (core::qsa_index_tiered(want)) {
+        const uint64_t prefix = core::qsa_index_prefix(want);
+        const uint64_t full=(uint64_t(want)/4+2)*session_g.idx_key_dim*sizeof(float);
+        const uint64_t aligned=(full + (2ull<<20)-1) & ~((2ull<<20)-1);
+        if (aligned > prefix) {
+            // The solo state and one grouped prefill stay private. Both
+            // cards still map the whole index, even when sharing the RAM.
+            const auto shared = core::ram_pair_bytes(want, sessions, o.prompt_cache, o.prefill_chunk);
+            const uint64_t copies = 2 * uint64_t(sessions);
+            p.host.pinned += session_g.n_qsa_layers() *
+                (copies * (aligned - prefix) - uint64_t(std::max(sessions - 2, 0)) * shared);
+        }
+    }
     if (mtp) p.host.pinned += core::MtpDrafter::host_bytes(k.draft, want, o.spec, o.mtp_window, o.batch);
     if (ask.req.ple_io == "ram") p.host.ple = tensor_bytes(tensors, "per_layer_token_embd.weight");
     if (!o.mmap_experts) p.host.expert_bytes = p.experts_total_bytes;
@@ -84,6 +97,9 @@ void tensor_cards(const model::MemoryAsk& ask, const Options& o, const PlanPack&
         c.sessions = sessions;
         c.workspace += cuda_malloc_bytes(session_bytes) - session_bytes +
                        (sessions - 1) * (cuda_malloc_bytes(slot_bytes) - slot_bytes);
+        const uint64_t tier_device = uint64_t(sessions) * session_g.n_qsa_layers() * core::tp_index_device_bytes(want);
+        c.kv += tier_device;
+        c.kv_full += tier_device;
         const uint64_t fixed = c.used();
         const uint64_t before_experts = fixed < room.free ? room.free - fixed : 0;
         // Tensor mode never borrows expert slots for the prompt path: reserve at least the smallest chunk's prompt
@@ -138,7 +154,7 @@ void tensor_cards(const model::MemoryAsk& ask, const Options& o, const PlanPack&
         c.runtime = prompt_min + generate::tensor_runtime_bytes(
             a, window_rows, graphs, o.batch, rings, core::vmm::granularity(),
             available - (int64_t) prompt_min - (int64_t) generate::tensor_cache_bytes(stride, (uint64_t) p.experts_total));
-        const uint64_t sessions_b = cuda_malloc_bytes(session_bytes) + (sessions - 1) * cuda_malloc_bytes(slot_bytes);
+        const uint64_t sessions_b = tier_device + cuda_malloc_bytes(session_bytes) + (sessions - 1) * cuda_malloc_bytes(slot_bytes);
         const generate::TensorBudget budget{early, sessions_b, fixed - early - sessions_b, c.reserve, c.runtime,
                                             half, p.experts_total};
         c.experts = budget.halves(c.free);

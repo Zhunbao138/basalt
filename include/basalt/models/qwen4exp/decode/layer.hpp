@@ -200,7 +200,9 @@ void layer_set_shared_early(bool enabled);
 /// `max_cells` is the sequence capacity the arena was sized for, and it fixes the rope table's length: a table
 /// shorter than the sequence would have `rope_neox_apply` read past it, which is a wrong rotation rather than a
 /// fault.
+struct DiskIndex;
 struct QsaState {
+    DiskIndex* disk_index = nullptr;   ///< Owned by the physical session only. Views do not free it.
     uint16_t* k_pool = nullptr;      ///< [page][kv_head][page_size][head_dim] fp16 (null in INT8 mode)
     uint16_t* v_pool = nullptr;
     /// INT8 KV (qsa_set_kv_int8). Codes [page][kv_head][page_size][head_dim], one FP16 scale per 64.
@@ -307,6 +309,10 @@ int64_t qsa_kv_resident();
 /// Disk-backed INT8 KV streaming directory (empty: disabled).
 void qsa_set_kv_disk_dir(const std::string& dir);
 const std::string& qsa_kv_disk_dir();
+/// GPU portion of a mapped FP32 index in bytes. A host-only index also has zero GPU bytes.
+uint64_t qsa_index_prefix(int64_t cells);
+uint64_t tp_index_device_bytes(int64_t cells);
+bool qsa_index_tiered(int64_t cells);
 /// The fewest resident cells a streamed layer may have: one verify window's selections must fit at once, with room
 /// to spare - the window's rows x 514 whole blocks (kv_stream.hpp), floored at main's 20,480 cells for 8-row windows.
 /// The rows are the process's widest window, set with the KV flags below.

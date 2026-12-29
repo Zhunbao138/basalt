@@ -1,3 +1,4 @@
+#include "basalt/models/qwen4exp/kernels/index_filter.hpp"
 #include "run.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
@@ -26,6 +27,12 @@
 #include <exception>
 #include <string>
 
+namespace basalt::kernels {
+void index_snapshot(const float*,float*,int64_t,void*);
+void mf_warm(const KvStreamMap&,const QsaAttnPools&,const KvHostPools&,const QsaShapes&,
+             int64_t,int64_t,int64_t,const int32_t*,const int32_t*,void*);
+bool mf_stage_hot(const KvStreamMap&,const QsaAttnPools&,const KvHostPools&,const QsaShapes&,int64_t,void*);
+}
 namespace basalt::prefill {
 using namespace detail;
 
@@ -189,7 +196,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // it.  --exp kv_stage_mode=1 reads all.
     static const bool disk_full = basalt::core::exp_flag("kv_stage_mode", 0) == 1;
     const int64_t disk_blocks = disk_kv ? p0 / s.page_size : 0;
-    const bool disk_selected = !grouped_stage_live && disk_blocks >= 3 * T && !disk_full &&
+    const bool disk_selected = !st.kv_fp4 && !grouped_stage_live && disk_blocks >= 3 * T && !disk_full &&
                                (uint64_t) ((disk_blocks + 31) / 32) * sizeof(uint32_t) <= m.attn_bytes;
     if (staged && !grouped_stage_live && m.history_busy) {
         if (cudaStreamWaitEvent(m.cs, m.history_done, 0) != cudaSuccess) {
@@ -198,9 +205,15 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         }
         m.history_busy = false;
     }
-    if (staged && !grouped_stage_live && mode != HistoryStage::AsyncFull && !sparse_history) {
+    // Old complete pages are disjoint from both append and flush. A
+    // partial page, a resident prefix or a miss uses the original path.
+    const bool pending_mirror = disk_kv && m.history_copy && m.tp_sync && st.kv_fp4 && !st.kv_hybrid &&
+        p0 % s.page_size == 0 && disk_blocks > st.map.n_slots &&
+        st.kv_disk->has_prompt_prefix(st.kv_disk_layer, disk_blocks);
+    if (staged && !grouped_stage_live && mode != HistoryStage::AsyncFull && !sparse_history && !pending_mirror) {
         if (disk_kv) {
-            if (!st.kv_disk->stage_to_device(st.kv_disk_layer, pools_of(stage_pool, m.ident_table),
+            if (!(st.kv_fp4 && basalt::kernels::mf_stage_hot(st.map,core::qsa_attn_pools(st),stage_pool,s,p0,m.cs)) &&
+                !st.kv_disk->stage_to_device(st.kv_disk_layer, pools_of(stage_pool, m.ident_table),
                                              (p0 + s.page_size - 1) / s.page_size, m.cs, err,
                                              disk_selected ? disk_blocks : 0))
                 return false;
@@ -262,7 +275,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                 } else {
                     basalt::kernels::QsaAttnPools src = full_stage;
                     const int64_t row_off = b0 * s.n_head_kv * s.page_size;
-                    if (st.kv_int8) {
+                    if (st.kv_fp4) {
+                    src.k_q4 += row_off*(s.head_dim/32)*18;
+                    src.v_q4 += row_off*(s.head_dim/32)*18;
+                } else if (st.kv_int8) {
                         src.k_q += row_off * s.head_dim;
                         src.v_q += row_off * s.head_dim;
                         src.k_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
@@ -289,7 +305,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                 // flush the blocks this chunk completed, [b0, b_complete), from the stage
                 basalt::kernels::QsaAttnPools src = pools_of(stage_pool, m.ident_table);
                 const int64_t row_off = b0 * s.n_head_kv * s.page_size;
-                if (st.kv_int8) {
+                if (st.kv_fp4) {
+                    src.k_q4 += row_off*(s.head_dim/32)*18;
+                    src.v_q4 += row_off*(s.head_dim/32)*18;
+                } else if (st.kv_int8) {
                     src.k_q += row_off * s.head_dim;
                     src.v_q += row_off * s.head_dim;
                     src.k_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
@@ -375,14 +394,93 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     const uint64_t tp_bytes = m.attn_bytes;
     const int64_t tp_nbid = (int64_t) m.steps_host[(size_t) ((T - 1) * basalt::kernels::kStepCount +
                                                              basalt::kernels::kStepNBid)];
+    const float* score_keys = st.idx_pooled;
+    const uint16_t* packed_keys = nullptr;
+    const auto hint = st.disk_index ? core::index_hint(st.disk_index) : basalt::kernels::IndexHint{};
+    const int64_t snapshot = (tp_nbid + 2) * st.idx_pooled_stride;
+    const bool can_snapshot = st.disk_index && m.tp_sync && m.tp_bo32 && !m.borrowed &&
+        snapshot > 0 && size_t(snapshot) <= m.tp_bo32_floats && snapshot % 4 == 0 &&
+        tp_nbid + 2 <= st.idx_pooled_rows && uint64_t(snapshot) * sizeof(float) > core::qsa_index_prefix(st.max_cells) &&
+        !std::getenv("BKV_INDEX_DIRECT");
+    const bool bf_ready = basalt::kernels::qsa_block_scores_bf16_ready(s);
+    // At 256K the packed operands need only 16 MiB. Also pack local keys
+    // when enough queries reuse them. Leave short appends on the direct path.
+    const bool compact = st.max_cells == 262144 && m.tp_sync && m.tp_bo32 && !m.borrowed &&
+                         st.kv_fp4 && T >= 256 && tp_nbid >= 512 && tp_nbid <= st.idx_pooled_rows &&
+                         st.idx_pooled_stride >= 128 && st.idx_pooled_stride % 4 == 0 &&
+                         size_t(tp_nbid) * 64 <= m.tp_bo32_floats &&
+                         (!st.disk_index || (hint.words && hint.end && !std::getenv("BKV_INDEX_DIRECT")));
+    const bool long_disk = can_snapshot && st.kv_disk && hint.bits == 6 && hint.words &&
+                           hint.first == 0 && st.idx_pooled_stride == 128 && pos0 + n > m.T;
+    const bool pack = bf_ready && (compact || long_disk) && qsa_index >= 0 && qsa_index < 10 &&
+                      owner.next_ == nullptr && tp_nbid > 0;
+    if (pack) {
+        // The TP output is idle until the attention epilogue. During a
+        // multi-chunk read the decode hint is idle too. Invalidate both
+        // decode formats before overwriting it, so an interrupted read can
+        // always fall back to the original FP32 index. Keep ctl[14] intact.
+        auto* dst = reinterpret_cast<uint16_t*>(m.tp_bo32);
+        auto* prefix = reinterpret_cast<uint16_t*>(hint.words);
+        int& retained = run.retained_keys[qsa_index];
+        const int capacity = int(int64_t(hint.capacity - hint.first) * hint.bits / 16);
+        const int kept = std::min(retained, std::max(0, int(p0 / s.idx_block) - hint.first));
+        const bool last = c0 + T >= n;
+        const int save = last ? 0 : std::min(std::max(0, int(tp_nbid) - hint.first), capacity);
+        if (save && !retained && (cudaMemsetAsync(hint.end, 0, sizeof(int), m.cs) != cudaSuccess ||
+                                  cudaMemsetAsync(hint.end + 2, 0, sizeof(int), m.cs) != cudaSuccess)) {
+            err = "prefill: retiring the previous index";
+            return false;
+        }
+        basalt::kernels::qsa_pack_bf16(st.idx_pooled, int(tp_nbid), dst, prefix, kept, save, m.cs,
+                                        int(st.idx_pooled_stride), hint.first);
+        retained = save;
+        packed_keys = dst;
+        if (last && hint.words) basalt::kernels::index_build_hint(hint, st.idx_pooled, int((p0 + T) / s.idx_block), m.cs);
+    } else {
+        if (qsa_index < 10) run.retained_keys[qsa_index] = 0;
+        if (can_snapshot) {
+            basalt::kernels::index_snapshot(st.idx_pooled, m.tp_bo32, snapshot, m.cs);
+            score_keys = m.tp_bo32;
+        }
+        if (st.disk_index)
+            basalt::kernels::index_build_hint(hint, score_keys, int((p0 + T) / s.idx_block), m.cs);
+    }
+    // Synchronize the two streams at the beginning and end of scoring.
+    // In between, DMA writes only the old prefix of the KV stage, while
+    // the compute stream works on the index and the per-query selection.
+    if (pending_mirror) {
+        if (cudaEventRecord(m.stage_available, m.cs) != cudaSuccess ||
+            cudaStreamWaitEvent(m.history_copy, m.stage_available, 0) != cudaSuccess) {
+            err = "prefill: releasing the prompt stage";
+            return false;
+        }
+        if (!st.kv_disk->stage_to_device(st.kv_disk_layer, pools_of(m.stage, m.ident_table),
+                                          disk_blocks, m.history_copy, err)) return false;
+        if (cudaEventRecord(m.history_done, m.history_copy) != cudaSuccess) {
+            err = "prefill: recording the prompt mirror";
+            return false;
+        }
+        m.history_busy = true;
+    }
     // the two-pass keys are prepared once, for a card where the BF16 scorer declines
     bool tp_ok = false, tp_tried = false;
     // The BF16 scorer's rows are as wide as the chunk's last query reaches, not as wide as the longest context the start
     // allows: the scores scratch (sel_batch rows of max_blocks) holds proportionally more queries a call, so a short
     // context scores and selects wide windows (full grids, few launches) where a long one keeps its rows.  Every
     // kernel takes the row stride as a parameter and writes only below the query's own block count: the ids do not change.
+    float* score_buffer=m.sel_scores;
+    if (!score_buffer) {
+        if (!run.prompt_scores) {
+            const size_t bytes=size_t(m.sel_batch)*size_t(m.max_blocks)*sizeof(float);
+            const auto rc=cudaMallocAsync(&run.prompt_scores,bytes,run.cs);
+            if (rc!=cudaSuccess) {
+                err=std::string("QSA prompt score allocation failed: ")+cudaGetErrorString(rc);
+                return false;
+            }
+        }
+        score_buffer=run.prompt_scores;
+    }
     int64_t sel_win = m.sel_batch, sel_stride = m.max_blocks;
-    const bool bf_ready = basalt::kernels::qsa_block_scores_bf16_ready(s);
     if (bf_ready) {
         const int64_t cols = std::min<int64_t>(m.max_blocks, (tp_nbid + 2 + 63) / 64 * 64);
         // a window's scores stay in the L2 between the scorer and the select (96 MB on the 5090)
@@ -404,30 +502,30 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                 m.steps_host.data() + t0 * basalt::kernels::kStepCount, nb, sel_stride, m.cap,
                                                 s, m.sel_scores, m.sel_ids + t0 * m.cap, m.attn, tp_bytes, m.cs)) continue;
         // the scores in BF16 MMA (NInfer's indexer scorer); a card without tensor cores keeps the FP32 scorers
-        const bool bf_call = basalt::kernels::qsa_block_scores_bf16(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
-                                                                    steps0, nb, sel_stride, s, m.sel_scores, m.cs,
-                                                                    active);
+        const bool bf_call = basalt::kernels::qsa_block_scores_bf16(score_keys, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
+                                                                    steps0, nb, sel_stride, s, score_buffer, m.cs,
+                                                                    active, packed_keys);
         if (!bf_call && !tp_tried) {
             tp_tried = true;
             tp_ok = !tp_off && IDXD == 128 && tp_nbid + 1 >= tp::kMinBlocks &&
-                    basalt::kernels::qsa_two_pass_keys(st.idx_pooled, st.idx_pooled_stride, tp_nbid, m.sel_batch, sel_stride, m.attn,
+                    basalt::kernels::qsa_two_pass_keys(score_keys, st.idx_pooled_stride, tp_nbid, m.sel_batch, sel_stride, m.attn,
                                                        tp_bytes, m.cs);
         }
         const bool tp_call = !bf_call && tp_ok && active >= tp::kMinBlocks &&
-                             basalt::kernels::qsa_block_scores_two_pass(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
+                             basalt::kernels::qsa_block_scores_two_pass(score_keys, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
                                                                         steps0, nb, m.sel_batch, sel_stride, s,
-                                                                        m.sel_scores, m.attn, tp_bytes, m.cs, active);
+                                                                        score_buffer, m.attn, tp_bytes, m.cs, active);
         // the scores on tensor cores (3xTF32: FP32-level, not bitwise)
-        if (!bf_call && !tp_call && !basalt::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
-                                                                         steps0, nb, sel_stride, s, m.sel_scores,
+        if (!bf_call && !tp_call && !basalt::kernels::qsa_block_scores_tc(score_keys, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
+                                                                         steps0, nb, sel_stride, s, score_buffer,
                                                                          m.cs, active))
-            basalt::kernels::qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ, steps0, nb,
-                                              sel_stride, s, m.sel_scores, m.cs, active);
+            basalt::kernels::qsa_block_scores(score_keys, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ, steps0, nb,
+                                              sel_stride, s, score_buffer, m.cs, active);
         // the partitioned radix select (NInfer's) where m.attn is free (not the two-pass scores' scratch), at every
         // depth (the layout gives m.attn the room of its candidates); the same ids
-        if (!(bf_call && basalt::kernels::qsa_block_topk_part(m.sel_scores, steps0, nb, sel_stride, m.cap, s,
+        if (!(bf_call && basalt::kernels::qsa_block_topk_part(score_buffer, steps0, nb, sel_stride, m.cap, s,
                                                               m.sel_ids + t0 * m.cap, m.attn, tp_bytes, m.cs, active)))
-            basalt::kernels::qsa_block_topk(m.sel_scores, steps0, nb, sel_stride, m.cap, s,
+            basalt::kernels::qsa_block_topk(score_buffer, steps0, nb, sel_stride, m.cap, s,
                                             m.sel_ids + t0 * m.cap, m.cs, active);
         if (tp_call && tp_check) {
             // this stage's own buffers, on its own card (a layer split runs one Prefill per card), freed with m.owned
@@ -448,13 +546,13 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             }
             float* const ref_sc = m.tp_ref_sc;
             int32_t* const ref_ids = m.tp_ref_ids;
-            if (!basalt::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ, steps0, nb,
+            if (!basalt::kernels::qsa_block_scores_tc(score_keys, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ, steps0, nb,
                                                       m.max_blocks, s, ref_sc, m.cs, active)) {
                 err = "qsa_two_pass_check: the tensor-core scorer did not run";
                 return false;
             }
             basalt::kernels::qsa_block_topk(ref_sc, steps0, nb, m.max_blocks, m.cap, s, ref_ids, m.cs, active);
-            if (!basalt::kernels::qsa_two_pass_check(m.sel_scores, m.sel_ids + t0 * m.cap, ref_sc, ref_ids, steps0, nb,
+            if (!basalt::kernels::qsa_two_pass_check(score_buffer, m.sel_ids + t0 * m.cap, ref_sc, ref_ids, steps0, nb,
                                                      m.sel_batch, m.max_blocks, m.cap, m.attn, m.cs)) {
                 static std::atomic<bool> said{false};
                 if (!said.exchange(true))
@@ -493,6 +591,16 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                     disk_blocks, T, m.cap, m.sel_ids, m.steps_dev, reinterpret_cast<uint32_t*>(m.attn),
                                     m.cs, err))
         return false;
+    // The history and newly appended ranges first meet at warming and attention.
+    if (pending_mirror) {
+        if (cudaStreamWaitEvent(m.cs, m.history_done, 0) != cudaSuccess) {
+            err = "prefill: waiting for the prompt mirror";
+            return false;
+        }
+        m.history_busy = false;
+    }
+    if (disk_kv && st.kv_fp4)
+        basalt::kernels::mf_warm(st.map,core::qsa_attn_pools(st),stage_pool,s,p0,T,m.cap,m.sel_ids,m.steps_dev,m.cs);
     basalt::kernels::QsaAttnPools pools = staged ? pools_of(stage_pool, m.ident_table)
                                                  : core::qsa_attn_pools(st);
     pools.kv_fp4 = st.kv_fp4;
@@ -550,7 +658,9 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     adapt(v.layer(), {{Proj::O, m.bo, N}}, m.attn_h);
     // Warm-seed the streamed layer's resident VRAM pool from the current stage pool on the prompt's final chunk so decode
     // starts with hot blocks already resident instead of hitting a cold-start NVMe/PCIe miss wave.
-    if (staged && !st.kv_hybrid && c0 + T == run.n && st.map.ctl != nullptr &&
+    // NVFP4 disk pools are shared across layers and already seeded by mf_warm.
+    // Their slot IDs can exceed the local per-layer slot count, unlike CLOCK IDs.
+    if (staged && !(disk_kv && st.kv_fp4) && !st.kv_hybrid && c0 + T == run.n && st.map.ctl != nullptr &&
         st.map.n_slots >= basalt::kernels::kKvStreamMinSlots && m.sel_scores != nullptr) {
         const int64_t total_blocks = (p0 + T + s.page_size - 1) / s.page_size;
         const bool stage_full = !sparse_history && !disk_selected;

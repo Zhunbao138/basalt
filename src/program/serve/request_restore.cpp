@@ -1,5 +1,8 @@
 // src/program/serve/request_restore.cpp - request restore operations.
 #include "err_line.hpp"
+#include "disk_followup.hpp"
+#include <cstdlib>
+#include <string_view>
 #include "prefix_anchor.hpp"
 #include "prompt_parts.hpp"
 #include "request.hpp"
@@ -11,6 +14,27 @@ namespace basalt::program::serve {
 bool Request::starts_with(std::span<const int32_t> pre, const std::vector<ImgKey>& pre_imgs) {
     const int64_t L = (int64_t) pre.size();
     if (L < 1 || L > n - 1) return false;
+    if (runtime_.o.slot_local_grid && L != n - 1) {
+        // In the explicitly selected chat mode, keep the model's actual
+        // response, exactly as returned by this slot. Do not accept token
+        // re-spellings, an edited message, media, an incomplete admission,
+        // any other session or any checkpoint through this path.
+        const char* chat = std::getenv("BKV_CONTINUE_CHAT");
+        if (chat && std::string_view(chat) == "1" && pre.data() == runtime_.live.data() && pre.size() == runtime_.live.size() &&
+            runtime_.live_ok && !own_partial && !geni && !ppl && !req_decode_only && req_score < 0 &&
+            pre_imgs.empty() && runtime_.req_imgs.empty() && n - L <= 64 &&
+            disk_chat_tail({ids32.data() + L, static_cast<size_t>(n - L)}, runtime_.o.eos_ids,
+                           runtime_.o.turn_token, runtime_.o.reply_role_token,
+                           runtime_.slot_session(0).prompt_fold_turn_limit())) {
+            return basalt::core::conversation_ids_equal(pre.data(), pre.size(), ids32.data());
+        }
+        // A request that extends the previous prompt may use the last
+        // complete TP chunk, never a partial prefill block of another length.
+        auto& model = runtime_.slot_session(0);
+        const int grid = model.prefill_mixed_chunk_rows();
+        const auto cut = model.fixed_prompt_prefix_cut(0, n - 1);
+        if (!cut || L > *cut || grid <= 0 || L % grid != 0) return false;
+    }
     if (!basalt::core::conversation_ids_equal(pre.data(), pre.size(), ids32.data())) return false;
     return runtime_.imgs_below(runtime_.req_imgs, L) == pre_imgs;
 }
@@ -27,6 +51,7 @@ HeldMeet Request::meets(std::span<const int32_t> held, const std::vector<ImgKey>
                                                        runtime_.o.image_pad_id, runtime_.o.video_pad_id))
         return {};
     // A continuation must keep the reply tokens already drawn, even when the prompt changes length.
+    if (runtime_.o.slot_local_grid && m.respelled()) return {};
     if (m.respelled() && req_reply > 0 && req_reply <= n && m.resume > req_reply) return {};
     return m;
 }
@@ -667,6 +692,10 @@ Flow Request::restore() {
     turn_anchor = !from_live || resume == 0 || (slot_source >= 0 && slot_ck != nullptr);
     read_from = resume;
     drop_stale_reuse();   // another session may have overwritten the cells since
+    if (runtime_.o.slot_local_grid && from_live && !resumed_partial && read_from > 0) {
+        basalt::log::info("basalt serve", "DISK_LIVE slot=%d reused=%lld suffix=%lld",
+                          own_slot, (long long) read_from, (long long) (n - read_from));
+    }
     runtime_.conversations->limit_reuse(read_from);
     runtime_.pp_total = n;
     runtime_.pp_from = read_from;
