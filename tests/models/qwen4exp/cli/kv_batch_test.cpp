@@ -12,6 +12,13 @@ static void check(bool ok, const char* what) {
 int main() {
     using basalt::models::qwen4exp::cli::batch_slots_off_reason;
     using basalt::models::qwen4exp::cli::kv_has_batch_kernels;
+    using basalt::models::qwen4exp::cli::grow_host_kv;
+    check(!grow_host_kv(true, 1, false, 40960, "nvfp4", false), "one slot keeps eager host backing");
+    check(grow_host_kv(true, 2, false, 40960, "nvfp4", false), "multiple slots grow streamed NVFP4");
+    check(!grow_host_kv(true, 2, true, 40960, "nvfp4", false), "layer splits keep eager backing");
+    check(!grow_host_kv(true, 2, false, 40960, "nvfp4", true), "disk backing stays separate");
+    check(!grow_host_kv(true, 2, false, 40960, "int8", false), "other formats keep eager backing");
+    check(!grow_host_kv(true, 2, false, 0, "nvfp4", false), "resident KV has no host backing");
     check(kv_has_batch_kernels("int8", 0), "int8 runs shared windows");
     check(kv_has_batch_kernels("int8", 1024), "a resident-budget int8 runs shared windows");
     check(kv_has_batch_kernels("fp16", 0), "a resident fp16 runs shared windows");

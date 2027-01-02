@@ -307,7 +307,7 @@ int sessions(Context& context) {
     // whole base out of the expert cache.
     const bool tp_on = context.tp != nullptr && context.tp->active;
     const int64_t kv_floor = elastic_kv_floor(context);
-    const bool grow_host = o.serve && !multi_gpu && o.kv_resident > 0 && o.kv == "nvfp4" && o.kv_disk.empty();
+    const bool grow_host = cli::grow_host_kv(o.serve, o.batch, multi_gpu, o.kv_resident, o.kv, !o.kv_disk.empty());
     basalt::core::qsa_set_kv_elastic(kv_floor);
     struct KvElasticGuard {
         bool active = true;

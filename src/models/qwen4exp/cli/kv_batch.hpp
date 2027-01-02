@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 
 namespace basalt::models::qwen4exp::cli {
@@ -10,6 +11,13 @@ namespace basalt::models::qwen4exp::cli {
 inline bool kv_has_batch_kernels(const std::string& kv, int kv_resident) {
     (void) kv_resident;
     return kv == "int8" || kv == "fp16" || kv == "k8v5" || kv == "nvfp4";
+}
+
+// A lone slot avoids the extra host page mappings on its decode path. With several
+// slots, grow the pinned planes as needed instead of pinning every idle slot in full.
+inline bool grow_host_kv(bool serve, int batch, bool layer_split, int64_t resident,
+                         const std::string& kv, bool disk) {
+    return serve && batch > 1 && !layer_split && resident > 0 && kv == "nvfp4" && !disk;
 }
 
 // Why requested batch slots cannot run and fall back to solo (one request at a time), or nullptr when slots stay on.
