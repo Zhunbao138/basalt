@@ -297,7 +297,7 @@ The cells a little below int8 (prose, C=64 steady, 500K) differ in acceptance, n
 
 `--kv-resident N` streams the cache from pinned RAM (or one shared `--kv-disk DIR` backing file for `int8`, `nvfp4` and `fp16`). With `--max-running > 1`, all slots on a card share one VRAM page pool of N cells per QSA layer with cross-slot CLOCK eviction rather than duplicating a fixed pool per slot, and `--kv-resident N` must cover the batch verify window's resident minimum. With `nvfp4`, `int8`, `k8v5` and `fp16` the streamed cache takes the fused decode prelude and its slots share batch windows (the resolve runs on parallel blocks, PDL-linked), and its output is bitwise the resident cache's. Streamed `nvfp4` on the same card at 32K: structured output 1,152 tok/s against 1,178 resident, and 16 concurrent requests 4,359 against 4,488. At 128K and 500K it is 7 to 9% below resident (the PCIe page copies) and frees 2.7 GiB at 500K. `k8v4` still takes turns.
 
-With one slot, streamed NVFP4 keeps its full pinned K/V allocation. With `--max-running > 1` on one GPU or in
+With one slot and no `--kv-disk`, streamed NVFP4 keeps its full pinned K/V allocation. With `--max-running > 1` on one GPU or in
 tensor mode and no `--kv-disk`, each slot can grow its pinned K/V copy as the conversation grows. The slot starts with one host allocation granule per plane and releases unused tail mappings on reset. The
 planner still budgets the full context. Growth respects the RAM reserve and can be refused if other workloads have
 taken the available memory. This requires host VMM and whole-granule planes. Other layouts keep the full allocation.
